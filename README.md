@@ -9,7 +9,7 @@ over, builds or reuses a container from the project's own environment file
 ports forwarded back. It is a client only: the machines just need `sshd`.
 
 ```bash
-uv tool install git+https://github.com/dczvv6pvcd-eng/lumy-link   # or: pipx install ...
+uv tool install git+https://github.com/lumy-devs/link   # or: pipx install ...
 ```
 
 ```bash
