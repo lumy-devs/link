@@ -108,14 +108,14 @@ A machine you can only reach through another one (or several) is linked
 
 ```bash
 lumy link add me@bastion.example.org --name bastion
-lumy link add me@10.0.0.5 --name gpu --via bastion      # 2 hops
-lumy link add me@10.1.0.9 --name inner --via gpu        # 3 hops; any depth
+lumy link add me@gpu.example.org --name gpu --via bastion   # 2 hops
+lumy link add me@inner.example.org --name inner --via gpu  # 3 hops; any depth
 ```
 
 Every hop connects with its own device key, pinned host key and post-quantum
 key exchange (`ssh -W` through a ProxyCommand lumy builds from that remote).
 A linked hop only lets a device tunnel to its own loopback, so `--via` also
-adds `permitopen="10.0.0.5:22"` for exactly that target to this device's line
+adds `permitopen="gpu.example.org:22"` for exactly that target to this device's line
 on the hop; `lumy link rm gpu` takes it back. Hops can have compute off.
 Pairing works the same way, one hop at a time: pair `bastion`, then `gpu`
 (approving adds the permission for the new device on `bastion`).
