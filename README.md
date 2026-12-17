@@ -120,6 +120,14 @@ on the hop; `lumy link rm gpu` takes it back. Hops can have compute off.
 Pairing works the same way, one hop at a time: pair `bastion`, then `gpu`
 (approving adds the permission for the new device on `bastion`).
 
+If you only want the inner machine, give `--via` the login node's address
+instead of a remote name. lumy links it as a pass-through only (no compute, no
+sharing, through to that one machine) and `lumy link rm` takes it away again:
+
+```sh
+lumy link add me@inner.example.org --via me@login.example.org   # one command, two logins
+```
+
 Machines that share one home directory (university pools, clusters) are fine:
 each link is its own key and line in that one `authorized_keys`, so linking
 the inner machine keeps the hop's line, and `lumy link rm` removes only its own.

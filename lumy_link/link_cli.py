@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 from . import checklist, link, remotes, tunnel
 from .remotes import Remote
@@ -47,11 +49,35 @@ def _describe(compute: bool, share: bool) -> str:
             f"sharing {'on' if share else 'off'}")
 
 
+def _is_address(via: str, st) -> bool:
+    return via not in st.remotes and ("@" in via or "." in via)
+
+
+def _add_hop(a, name: str, hp: str) -> str:
+    """--via USER@HOST: link that host as a pass-through only (no compute, no sharing, jump to hp)."""
+    hop = f"{name}-hop"
+    m = re.fullmatch(r"([^\[\]]+):(\d+)", a.via)
+    host, port = (m.group(1), int(m.group(2))) if m else (a.via, None)
+    _say(f"setting up {host} as a pass-through to {hp} only (no compute there): remote {hop!r}")
+    ns = argparse.Namespace(**{**vars(a), "host": host, "name": hop, "via": None, "jump": None, "port": port,
+                               "compute": False, "share": False, "yes": True, "default": False,
+                               "workdir": ".lumy", "hop_for": name, "jump_to": [hp],
+                               "authorized_keys": a.via_authorized_keys})
+    if cmd_link_add(ns) != 0:
+        raise link.LinkError(f"could not set up {a.via}")
+    return hop
+
+
 def cmd_link_add(a) -> int:
     st = remotes.Store.load()
     name = a.name or a.host.rpartition("@")[2].split(".")[0].lower()
     if name == "local":
         raise link.LinkError("'local' is built in; pass --name")
+    hop_for, jump_to = getattr(a, "hop_for", None), getattr(a, "jump_to", None) or ()
+    if a.via and _is_address(a.via, st):
+        direct = Remote(name=name, host=a.host, port=a.port, ssh_options=a.ssh_option or [], kex=a.kex).validate()
+        a.via = _add_hop(a, name, link.target_of(direct))
+        st = remotes.Store.load()
     if name in st.remotes and st.remotes[name].link is None and not a.yes:
         _say(f"remote {name!r} exists (unlinked); it will be replaced by the link")
     dev = link.device()
@@ -77,23 +103,27 @@ def cmd_link_add(a) -> int:
         _say("no known host key for it yet: ssh will show its fingerprint; compare before accepting")
     # 2. This device's key.
     pub = link.ensure_key(name, a.key_type, a.passphrase)
-    line = link.authorized_line(pub, perms["compute"], perms["share"])
+    line = link.authorized_line(pub, perms["compute"], perms["share"], jump_to=jump_to)
     # 3. Install it with one normal login.
     _say(f"logging in to {a.host} once to install this device's key")
     out = link.run_bootstrap(base, link.remote_script("add", dev["id"], line, a.authorized_keys), a.identity)
     if "LUMY_OK" not in out:
         raise link.LinkError("the remote did not confirm the key change")
     # 4. Store the remote with only that key and the pinned host key.
+    rec = link.link_record(dev["id"], perms["compute"], perms["share"], a.key_type, a.authorized_keys,
+                           jump_to=jump_to)
+    if hop_for:
+        rec["hop_for"] = hop_for
     r = replace(base, identity=str(link.key_path(name)),
-                ssh_options=link.pinned_options(name, base.ssh_options, "yes"),
-                link=link.link_record(dev["id"], perms["compute"], perms["share"], a.key_type,
-                                      a.authorized_keys)).validate()
+                ssh_options=link.pinned_options(name, base.ssh_options, "yes"), link=rec).validate()
     link.close_master(r)
     mode = link.verify(r)
     st.remotes[name] = r
-    if a.default or not st.default:
+    if not hop_for and (a.default or not st.default):
         st.default = name
     st.save()
+    if hop_for:
+        return 0
     print(f"linked {dev['name']} -> {name} ({a.host}): {_describe(perms['compute'], perms['share'])}")
     print(f"  key {link.key_path(name)} (only on this device); host key pinned in {link.pin_file(name)}")
     if mode == "compute":
@@ -197,8 +227,9 @@ def cmd_link_ls(a) -> int:
     rows = [r for r in st.remotes.values() if r.link]
     for r in rows:
         mark = "*" if r.name == st.default else " "
+        hop = f"  (pass-through for {r.link['hop_for']})" if r.link.get("hop_for") else ""
         print(f"{mark} {r.name:<12} {r.host:<28} compute={'on' if r.link['compute'] else 'off':<4}"
-              f"share={'on' if r.link['share'] else 'off':<4} since {r.link.get('linked', '?')[:10]}")
+              f"share={'on' if r.link['share'] else 'off':<4} since {r.link.get('linked', '?')[:10]}{hop}")
     if not rows:
         print("no linked machines (lumy link add USER@HOST)")
     return 0
@@ -262,18 +293,53 @@ def cmd_link_revoke(a) -> int:
     return 0
 
 
+def _own_hop(st, r: Remote) -> Remote | None:
+    """The pass-through `link add --via USER@HOST` made for r, if nothing else goes through it."""
+    hop = st.remotes.get(r.via) if r.via else None
+    if not hop or not hop.link or hop.link.get("hop_for") != r.name:
+        return None
+    return None if any(o.via == hop.name and o.name != r.name for o in st.remotes.values()) else hop
+
+
+def _remove_script(r: Remote) -> str:
+    pub = Path(f"{link.key_path(r.name)}.pub")
+    return link.remote_script("remove", r.link["device"], ak=r.link.get("authorized_keys"),
+                              key=pub.read_text().split()[1] if pub.is_file() else None)
+
+
+def _drop_hop(hop: Remote, identity: str | None) -> None:
+    """Gone already if it shares the target's home (the target's removal took both lines); else one login."""
+    link.close_master(hop)
+    try:
+        link.verify(hop)
+    except link.LinkError as e:
+        if "Permission denied" in str(e):
+            return
+    _say(f"removing the pass-through key on {hop.host} needs one normal login")
+    if "LUMY_OK" not in link.run_bootstrap(hop, _remove_script(hop), identity):
+        raise link.LinkError(f"{hop.host} did not confirm the key change")
+
+
 def cmd_link_rm(a) -> int:
     st = remotes.Store.load()
     r = _linked(a.name)
+    hop = None if a.local_only else _own_hop(st, r)
     if not a.local_only:
-        pub = link.key_path(a.name).with_name(link.key_path(a.name).name + ".pub")
-        key = pub.read_text().split()[1] if pub.is_file() else None
-        out = link.change_keys(r, link.remote_script("remove", r.link["device"],
-                                                     ak=r.link.get("authorized_keys"), key=key), a.identity)
-        if "LUMY_OK" not in out:
+        script = (_remove_script(hop) if hop else "") + _remove_script(r)
+        if "LUMY_OK" not in link.change_keys(r, script, a.identity):
             raise link.LinkError("the remote did not confirm; nothing removed here (--local-only to force)")
     link.close_master(r)
-    if r.via and r.via in st.remotes and not a.local_only:
+    if hop:
+        try:
+            _drop_hop(hop, a.identity)
+        except (link.LinkError, link.TransportError, OSError) as e:
+            _say(f"could not remove the pass-through key on {hop.host}: {e}; forgetting it here anyway "
+                 f"(its line on {hop.host} lets this device through to {r.name} only)")
+    if hop:
+        for p in (link.key_path(hop.name), Path(f"{link.key_path(hop.name)}.pub"), link.pin_file(hop.name)):
+            p.unlink(missing_ok=True)
+        del st.remotes[hop.name]
+    elif r.via and r.via in st.remotes and not a.local_only:
         hp = link.target_of(r)
         if not any(o.via == r.via and o.name != r.name and link.target_of(o) == hp for o in st.remotes.values()):
             try:
@@ -321,7 +387,8 @@ def register(sub) -> None:
     la.add_argument("host", help="user@host or an ~/.ssh/config alias")
     la.add_argument("--name")
     la.add_argument("--port", type=int)
-    la.add_argument("--via", metavar="REMOTE", help="reach it through another remote (chains: hop via hop)")
+    la.add_argument("--via", metavar="REMOTE|USER@HOST",
+                    help="reach it through another remote (chains), or USER@HOST: a pass-through set up for it")
     la.add_argument("--jump", help="ssh -J with your own ssh setup for that hop")
     la.add_argument("-o", "--ssh-option", action="append")
     la.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
@@ -333,6 +400,7 @@ def register(sub) -> None:
                     help="ed25519-sk: FIDO security key (touch to use; can't be copied off it)")
     la.add_argument("--passphrase", action="store_true", help="protect the device key with a passphrase")
     la.add_argument("--authorized-keys", help="remote authorized_keys path (default ~/.ssh/authorized_keys)")
+    la.add_argument("--via-authorized-keys", help="the same for a --via USER@HOST pass-through")
     la.add_argument("--default", action="store_true")
     perm_flags(la, edit=False)
     la.set_defaults(fn=cmd_link_add)

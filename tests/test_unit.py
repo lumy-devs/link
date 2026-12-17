@@ -901,3 +901,22 @@ def test_proxycommand_none_is_allowed():
     remotes.Remote(name="x", host="h", ssh_options=["ProxyCommand=none", "ProxyJump=none"]).validate()
     with pytest.raises(remotes.RemoteError):
         remotes.Remote(name="x", host="h", ssh_options=["ProxyCommand=nc %h %p"]).validate()
+
+
+def test_drop_hop_logs_in_only_while_the_hop_key_still_works(monkeypatch, tmp_path):
+    from lumy_link import link_cli
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / "remotes.yaml"))
+    hop = remotes.Remote(name="x-hop", host="u@h.example.org",
+                         link=link.link_record(link.device()["id"], False, False, "ed25519", None)).validate()
+    logins = []
+    monkeypatch.setattr(link, "close_master", lambda r: None)
+    monkeypatch.setattr(link, "run_bootstrap", lambda r, s, i: logins.append(s) or "LUMY_OK")
+
+    def gone(r):
+        raise link.LinkError("the device key does not work on u@h.example.org: Permission denied (publickey).")
+    monkeypatch.setattr(link, "verify", gone)
+    link_cli._drop_hop(hop, None)
+    assert logins == []
+    monkeypatch.setattr(link, "verify", lambda r: "tunnel-only")
+    link_cli._drop_hop(hop, None)
+    assert len(logins) == 1 and "lumy-device:" in logins[0]

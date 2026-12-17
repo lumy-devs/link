@@ -446,3 +446,45 @@ def test_via_with_one_home_on_both_machines(plain_box):
         assert lumy(d, "run", "-r", "login", "--no-sync", "--", "echo", "login-ok").stdout.strip() == "login-ok"
     finally:
         _stop_sshd(d2)
+
+
+def test_via_user_at_host_sets_up_a_pass_through(plain_box):
+    """One command for login node + inner machine; only the inner one is a machine you use."""
+    d, p1 = plain_box
+    kh, ak = d / "known_hosts", d / "authorized_keys"
+    d2, p2 = _hop_sshd(d / "clientkey.pub", kh, shared_ak=ak)
+    try:
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "inner", "--port", str(p2),
+             "--via", f"{_user()}@127.0.0.1:{p1}", "--yes", "--identity", str(d / "clientkey"),
+             "-o", f"UserKnownHostsFile={kh}", "-o", "ProxyJump=none", "--runtime", "host",
+             "--authorized-keys", str(ak), "--via-authorized-keys", str(ak), "--workdir", str(d / "w2"))
+        lines = [x for x in ak.read_text().splitlines() if "lumy-device:" in x]
+        hop = next(x for x in lines if f'permitopen="127.0.0.1:{p2}"' in x)
+        assert len(lines) == 2 and 'command="' in hop and "pty" not in hop.split(" ssh-")[0]
+        assert "pass-through for inner" in lumy(d, "link", "ls").stdout
+        assert lumy(d, "run", "-r", "inner", "--no-sync", "--", "echo", "inner-ok").stdout.strip() == "inner-ok"
+        assert "default: inner" in lumy(d, "remote", "ls").stdout or "* inner" in lumy(d, "link", "ls").stdout
+
+        lumy(d, "link", "rm", "inner")
+        assert "lumy-device:" not in ak.read_text()
+        assert "no linked machines" in lumy(d, "link", "ls").stdout
+    finally:
+        _stop_sshd(d2)
+
+
+def test_pass_through_with_its_own_authorized_keys(plain_box):
+    d, p1 = plain_box
+    kh = d / "known_hosts"
+    d2, p2 = _hop_sshd(d / "clientkey.pub", kh)
+    try:
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "inner", "--port", str(p2),
+             "--via", f"{_user()}@127.0.0.1:{p1}", "--yes", "--identity", str(d / "clientkey"),
+             "-o", f"UserKnownHostsFile={kh}", "--runtime", "host", "--workdir", str(d / "w2"),
+             "--authorized-keys", str(d2 / "authorized_keys"), "--via-authorized-keys", str(d / "authorized_keys"))
+        lumy(d, "link", "edit", "inner", "--no-share", "--yes")          # hop untouched by the target's edits
+        assert f'permitopen="127.0.0.1:{p2}"' in (d / "authorized_keys").read_text()
+        lumy(d, "link", "rm", "inner", "--identity", str(d / "clientkey"))
+        assert "lumy-device:" not in (d / "authorized_keys").read_text()
+        assert "lumy-device:" not in (d2 / "authorized_keys").read_text()
+    finally:
+        _stop_sshd(d2)
