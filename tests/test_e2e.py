@@ -415,13 +415,27 @@ def test_via_two_hops_and_pairing_through_them(plain_box):
         _stop_sshd(d3)
 
 
-def test_link_add_explains_a_server_without_passwords(plain_box):
+def test_link_add_falls_back_to_pairing_when_it_cant_log_in(plain_box):
+    """No approval when the new device can log in; when it can't, link add itself asks for one."""
     d, port = plain_box
-    p = lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "nopw", "--port", str(port), "--yes",
-             "-o", f"UserKnownHostsFile={d}/known_hosts", "-o", "IdentityFile=/dev/null",
-             "--authorized-keys", str(d / "authorized_keys"), check=False)
-    assert p.returncode == 1
-    assert "doesn't accept passwords, only: publickey" in p.stderr and "lumy link request nopw" in p.stderr
+    other = {"LUMY_REMOTES": str(d / "cfg-b" / "remotes.yaml"), "XDG_CACHE_HOME": str(d / "c-b")}
+    opts = ["--port", str(port), "--yes", "-o", f"UserKnownHostsFile={d}/known_hosts",
+            "--authorized-keys", str(d / "authorized_keys")]
+    p = lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "nopw", *opts, "-o", "IdentityFile=/dev/null",
+             env=other)
+    assert "doesn't accept passwords, only: publickey" in p.stderr and "can't log in there by itself" in p.stderr
+    code = p.stdout.strip()
+    assert code.startswith("lumy-pair-1:")
+    assert lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "nopw2", *opts, "-o", "IdentityFile=/dev/null",
+                "--no-pairing", env=other, check=False).returncode == 1
+
+    lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "box", *opts, "--identity", str(d / "clientkey"),
+         "--runtime", "host", "--workdir", str(d / "w"))
+    reply = lumy(d, "link", "approve", code, "--yes").stdout.strip()       # only one machine linked: no -r
+    lumy(d, "link", "accept", reply, env=other)
+    proj = d / "proj"
+    proj.mkdir()
+    assert lumy(proj, "run", "-r", "nopw", "--", "echo", "paired", env=other).stdout.strip() == "paired"
 
 
 def test_via_with_one_home_on_both_machines(plain_box):

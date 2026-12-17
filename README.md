@@ -127,16 +127,17 @@ the default.
 
 ### Pairing a device from another device
 
-You only need this when the new device *can't* log in by itself. If it has the
-password or a key the machine accepts, `lumy link add` on that device does the
-same with no second device involved, and approval would protect nothing: whoever
-holds the password can add keys anyway. Pairing is for the other cases:
-machines that only take keys (no passwords), a phone or shared computer you
-don't want to type the password on, or a login (2FA, hardware key) only your
-main device has. Then the new device gets in only when a linked device approves it:
+Run `lumy link add USER@HOST` on the new device either way. If it can log in
+(a password or a key the machine accepts), it installs its own key and no other
+device is involved: approval would protect nothing, since whoever can log in can
+add keys anyway. If it can't (key-only machine, a login only your main device
+has, a phone you don't want to type the password on), `link add` prints a
+pairing code instead, and a device that is already linked lets it in.
+`lumy link request NAME` prints such a code straight away; `--no-pairing` makes
+`link add` just fail.
 
 ```bash
-new$      lumy link request gpu     # prints a code and this device's key fingerprint
+new$      lumy link add me@gpu.example.org   # can't log in: prints a code + key fingerprint
 linked$   lumy link approve         # paste the code; compare the fingerprint; tick permissions
                                     # (it knows the machine from the code; -r NAME to choose another)
 new$      lumy link accept          # paste the reply

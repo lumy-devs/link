@@ -318,9 +318,8 @@ def run_bootstrap(r: Remote, script: str, identity: str | None = None) -> str:
             raise TransportError(f"{msg}: {cfg}")
         methods = auth_methods(r, identity)
         if methods is not None and not {"password", "keyboard-interactive"} & set(methods):
-            msg += (f". It doesn't accept passwords, only: {', '.join(methods)}. Log in once with a key it "
-                    f"already trusts (--identity ~/.ssh/KEY), or have a linked device approve this one "
-                    f"(lumy link request {r.name})")
+            msg += (f". It doesn't accept passwords, only: {', '.join(methods)} "
+                    f"(a key it already trusts works: --identity ~/.ssh/KEY)")
         raise TransportError(msg)
     return p.stdout.decode(errors="replace")
 

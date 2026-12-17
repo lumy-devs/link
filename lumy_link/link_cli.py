@@ -106,7 +106,14 @@ def cmd_link_add(a) -> int:
     line = link.authorized_line(pub, perms["compute"], perms["share"], jump_to=jump_to)
     # 3. Install it with one normal login.
     _say(f"logging in to {a.host} once to install this device's key")
-    out = link.run_bootstrap(base, link.remote_script("add", dev["id"], line, a.authorized_keys), a.identity)
+    try:
+        out = link.run_bootstrap(base, link.remote_script("add", dev["id"], line, a.authorized_keys), a.identity)
+    except link.TransportError as e:
+        if hop_for or a.no_pairing or link.auth_methods(base, a.identity) is None:
+            raise                               # not reachable / broken config: approval wouldn't help
+        _say(str(e))
+        _say("this device can't log in there by itself, so a device already linked has to let it in")
+        return _print_request(name, a.key_type, a.passphrase)
     if "LUMY_OK" not in out:
         raise link.LinkError("the remote did not confirm the key change")
     # 4. Store the remote with only that key and the pinned host key.
@@ -143,7 +150,11 @@ def _code_arg(value: str | None, what: str) -> str:
 
 
 def cmd_link_request(a) -> int:
-    code, fp = link.make_request(a.name, a.key_type, a.passphrase)
+    return _print_request(a.name, a.key_type, a.passphrase)
+
+
+def _print_request(name: str, key_type: str, passphrase: bool) -> int:
+    code, fp = link.make_request(name, key_type, passphrase)
     dev = link.device()
     _say("on a device already linked to the machine, run:  lumy link approve   and paste:")
     print(code, flush=True)
@@ -424,10 +435,13 @@ def register(sub) -> None:
     la.add_argument("--authorized-keys", help="remote authorized_keys path (default ~/.ssh/authorized_keys)")
     la.add_argument("--via-authorized-keys", help="the same for a --via USER@HOST pass-through")
     la.add_argument("--default", action="store_true")
+    la.add_argument("--no-pairing", action="store_true",
+                    help="if the login fails, just fail (default: print a pairing code for a linked device)")
     perm_flags(la, edit=False)
     la.set_defaults(fn=cmd_link_add)
 
-    rq = ls.add_parser("request", help="new device: print a pairing code for a linked device to approve")
+    rq = ls.add_parser("request", help="new device that can't log in: a pairing code for a linked device "
+                                       "(link add does this by itself when its login fails)")
     rq.add_argument("name", help="what to call the machine here")
     rq.add_argument("--key-type", default="ed25519", choices=("ed25519", "ed25519-sk"))
     rq.add_argument("--passphrase", action="store_true")
