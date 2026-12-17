@@ -152,7 +152,8 @@ def cmd_link_approve(a) -> int:
                                  "pairing through it needs it linked")
         rows = link.parse_list(link.change_keys(
             via, link.remote_script("list", via.link["device"], ak=via.link.get("authorized_keys")), a.identity))
-        row = next((x for x in rows if x["id"] == req["id"]), None)
+        # In a shared home the new device may already have other lines there; its hop line isn't this key.
+        row = next((x for x in rows if x["id"] == req["id"] and x["key"] != req["pub"]), None)
         if row is None:
             raise link.LinkError(f"{req['name']} isn't linked to {via.name} yet: pair it with {via.name} first "
                                  f"(lumy link request on it, then lumy link approve -r {via.name} here)")
@@ -265,8 +266,10 @@ def cmd_link_rm(a) -> int:
     st = remotes.Store.load()
     r = _linked(a.name)
     if not a.local_only:
+        pub = link.key_path(a.name).with_name(link.key_path(a.name).name + ".pub")
+        key = pub.read_text().split()[1] if pub.is_file() else None
         out = link.change_keys(r, link.remote_script("remove", r.link["device"],
-                                                     ak=r.link.get("authorized_keys")), a.identity)
+                                                     ak=r.link.get("authorized_keys"), key=key), a.identity)
         if "LUMY_OK" not in out:
             raise link.LinkError("the remote did not confirm; nothing removed here (--local-only to force)")
     link.close_master(r)

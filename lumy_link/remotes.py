@@ -99,7 +99,8 @@ class Remote:
                                   "pq|prefer|classic`, not an ssh option")
             if not _SSH_OPT.match(o):
                 raise RemoteError(f"{self.name}: ssh option {o!r} must look like Key=value")
-            if o.split("=", 1)[0].lower() in _LOCAL_EXEC_OPTS:
+            k, _, v = o.partition("=")
+            if k.lower() in _LOCAL_EXEC_OPTS and not (k.lower() == "proxycommand" and v.lower() == "none"):
                 raise RemoteError(f"{self.name}: ssh option {o.split('=')[0]} runs local commands; "
                                   "put it in ~/.ssh/config instead if you really want it")
         if self.link is not None and (not isinstance(self.link, dict) or not all(

@@ -876,3 +876,28 @@ def test_config_problem_names_the_fix(tmp_path):
     assert "line 2" in hint and "IgnoreUnknown UseKeychain" in hint
     cfg.write_text("IgnoreUnknown UseKeychain\nHost *\n    UseKeychain yes\n")
     assert transport.config_problem(["-F", str(cfg)], "h.example.org") is None
+
+
+def test_authorized_keys_one_line_per_key_in_a_shared_home(tmp_path):
+    ak = tmp_path / "authorized_keys"
+    ak.write_text("ssh-ed25519 AAAAother someone@else\n")
+    dev = link.device()
+    k1, k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOne", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITwo"
+    _ak_run(link.remote_script("add", dev["id"], link.authorized_line(k1, True, True, jump_to=["h.example.org:22"]),
+                               str(ak)))
+    _ak_run(link.remote_script("add", dev["id"], link.authorized_line(k2, True, False), str(ak)))
+    rows = link.parse_list(_ak_run(link.remote_script("list", dev["id"], ak=str(ak))))
+    assert sorted(r["key"] for r in rows) == [k1, k2]
+    _ak_run(link.remote_script("remove", dev["id"], ak=str(ak), key=k2.split()[1]))
+    rows = link.parse_list(_ak_run(link.remote_script("list", dev["id"], ak=str(ak))))
+    assert [(r["key"], r["jump_to"]) for r in rows] == [(k1, ["h.example.org:22"])]
+    _ak_run(link.remote_script("remove", dev["id"], ak=str(ak)))
+    assert ak.read_text() == "ssh-ed25519 AAAAother someone@else\n"
+    with pytest.raises(link.LinkError):
+        link.remote_script("remove", dev["id"], ak=str(ak), key="x' ; rm -rf ~")
+
+
+def test_proxycommand_none_is_allowed():
+    remotes.Remote(name="x", host="h", ssh_options=["ProxyCommand=none", "ProxyJump=none"]).validate()
+    with pytest.raises(remotes.RemoteError):
+        remotes.Remote(name="x", host="h", ssh_options=["ProxyCommand=nc %h %p"]).validate()

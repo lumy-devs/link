@@ -345,16 +345,19 @@ def test_pair_device_approved_by_another(plain_box):
     assert ak.read_text().count("lumy-device:") == 1
 
 
-def _hop_sshd(authorize: Path, known_hosts: Path) -> tuple[Path, int]:
-    """Another key-only sshd on 127.0.0.1 accepting `authorize`; its host key appended to known_hosts."""
+def _hop_sshd(authorize: Path, known_hosts: Path, shared_ak: Path | None = None) -> tuple[Path, int]:
+    """Another key-only sshd on 127.0.0.1 accepting `authorize`; its host key appended to known_hosts.
+    With shared_ak it reads that authorized_keys instead (one home on several machines)."""
     d = Path(subprocess.check_output(["mktemp", "-d", "/tmp/lumy-e2e.XXXX"], text=True).strip())
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / "hostkey")], check=True)
-    shutil.copy(authorize, d / "authorized_keys")
+    ak = shared_ak or d / "authorized_keys"
+    if not shared_ak:
+        shutil.copy(authorize, ak)
     port = _free_port()
     (d / "sshd_config").write_text(f"""Port {port}
 ListenAddress 127.0.0.1
 HostKey {d}/hostkey
-AuthorizedKeysFile {d}/authorized_keys
+AuthorizedKeysFile {ak}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
@@ -419,3 +422,27 @@ def test_link_add_explains_a_server_without_passwords(plain_box):
              "--authorized-keys", str(d / "authorized_keys"), check=False)
     assert p.returncode == 1
     assert "doesn't accept passwords, only: publickey" in p.stderr and "lumy link request nopw" in p.stderr
+
+
+def test_via_with_one_home_on_both_machines(plain_box):
+    """Like a university pool: the login node and the inner machine share ~/.ssh/authorized_keys."""
+    d, p1 = plain_box
+    kh, ak = d / "known_hosts", d / "authorized_keys"
+    d2, p2 = _hop_sshd(d / "clientkey.pub", kh, shared_ak=ak)
+    common = ["--yes", "--identity", str(d / "clientkey"), "-o", f"UserKnownHostsFile={kh}", "--runtime", "host",
+              "--authorized-keys", str(ak)]
+    try:
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "login", "--port", str(p1), *common,
+             "-o", "ProxyJump=none", "--workdir", str(d / "w1"))
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "inner", "--port", str(p2), "--via", "login",
+             *common, "--workdir", str(d / "w2"))
+        lines = [x for x in ak.read_text().splitlines() if "lumy-device:" in x]
+        assert len(lines) == 2 and sum(f'permitopen="127.0.0.1:{p2}"' in x for x in lines) == 1
+        assert lumy(d, "run", "-r", "inner", "--no-sync", "--", "echo", "inner-ok").stdout.strip() == "inner-ok"
+
+        lumy(d, "link", "rm", "inner")
+        lines = [x for x in ak.read_text().splitlines() if "lumy-device:" in x]
+        assert len(lines) == 1 and f"127.0.0.1:{p2}" not in lines[0]
+        assert lumy(d, "run", "-r", "login", "--no-sync", "--", "echo", "login-ok").stdout.strip() == "login-ok"
+    finally:
+        _stop_sshd(d2)

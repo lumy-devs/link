@@ -120,6 +120,12 @@ on the hop; `lumy link rm gpu` takes it back. Hops can have compute off.
 Pairing works the same way, one hop at a time: pair `bastion`, then `gpu`
 (approving adds the permission for the new device on `bastion`).
 
+Machines that share one home directory (university pools, clusters) are fine:
+each link is its own key and line in that one `authorized_keys`, so linking
+the inner machine keeps the hop's line, and `lumy link rm` removes only its own.
+If your `~/.ssh/config` already sends the hop through another jump host, add
+`-o ProxyJump=none` to the hop's `link add`; a `--via` remote ignores config jumps.
+
 `--jump HOST` still passes `ssh -J` through for hops you reach with your own
 ssh setup; lumy's settings then apply to the last hop only.
 

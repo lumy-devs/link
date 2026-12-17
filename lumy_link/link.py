@@ -139,21 +139,43 @@ def authorized_line(pub: str, compute: bool, share: bool, dev: dict | None = Non
     return f"{key_options(compute, share, jump_to)} {pub} lumy-device:{dev['id']}:{dev['name']}"
 
 
-def remote_script(mode: str, device_id: str, line: str | None = None, ak: str | None = None) -> str:
-    """add / remove this device's line, or list all lumy device lines."""
+def _key_b64(line: str) -> str:
+    m = re.search(r"(?:^|\s)(?:sk-)?(?:ssh-ed25519|ecdsa-sha2-\S+|ssh-rsa)(?:@openssh\.com)? ([A-Za-z0-9+/]+={0,3})(?:\s|$)",
+                  line)
+    if not m:
+        raise LinkError("bad key line")
+    return m.group(1)
+
+
+def remote_script(mode: str, device_id: str, line: str | None = None, ak: str | None = None,
+                  key: str | None = None) -> str:
+    """add / remove a line of this device, or list all lumy device lines.
+
+    Lines are replaced per key, not per device: one home directory (and so one
+    authorized_keys) is often shared by several machines, each linked with its
+    own key. remove without a key drops every line of the device (revoke)."""
     if not _ID.match(device_id):
         raise LinkError(f"bad device id {device_id!r}")
+    if mode == "add":
+        if not line or "\n" in line:
+            raise LinkError("bad key line")
+        key = _key_b64(line)
+    if key is not None and not re.fullmatch(r"[A-Za-z0-9+/]+={0,3}", key):
+        raise LinkError("bad key")
     akx = shlex.quote(ak) if ak else '"$HOME"/.ssh/authorized_keys'
     s = ["set -e", "umask 077", f"AK={akx}", 'D=$(dirname "$AK"); [ -d "$D" ] || mkdir -p "$D"',
          '[ -f "$AK" ] || : > "$AK"']
     if mode == "list":
         s.append("grep -F 'lumy-device:' \"$AK\" | sed 's/^/LUMY_KEY /' || true")
     elif mode in ("add", "remove"):
-        s += ['tmp="$AK.lumy.$$"',
-              f"grep -v -F {shlex.quote('lumy-device:' + device_id + ':')} \"$AK\" > \"$tmp\" || true"]
+        tag = shlex.quote("lumy-device:" + device_id + ":")
+        if key is None:
+            drop = f"grep -v -F {tag} \"$AK\" > \"$tmp\" || true"
+        else:
+            drop = (f"awk -v t={tag} -v k={shlex.quote(' ' + key + ' ')} "
+                    "'index($0, t) && index($0 \" \", k) {next} {print}' \"$AK\" > \"$tmp\"")
+        s += ['tmp="$AK.lumy.$$"', drop]
         if mode == "add":
-            if not line or "\n" in line:
-                raise LinkError("bad key line")
             s.append(f'printf "%s\\n" {shlex.quote(line)} >> "$tmp"')
         # Rewrite in place: keeps the file's owner, mode and SELinux label.
         s += ['cat "$tmp" > "$AK"', 'rm -f "$tmp"', "echo LUMY_OK"]
