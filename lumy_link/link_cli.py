@@ -1,6 +1,6 @@
 """`lumy link` and `lumy share`: pair this device with a machine, per-device permissions.
 
-    lumy link add USER@HOST [--name N] [--port P] [--jump J] [--identity LOGIN_KEY] [-o K=V]
+    lumy link add USER@HOST [--name N] [--port P] [--via REMOTE | --jump J] [--identity LOGIN_KEY] [-o K=V]
                   [--no-compute] [--no-share] [--yes] [--key-type ed25519|ed25519-sk] [--passphrase]
                   [--authorized-keys PATH] [--runtime R] [--gpus G] [--workdir W] [--default]
     lumy link ls
@@ -56,7 +56,16 @@ def cmd_link_add(a) -> int:
         _say(f"remote {name!r} exists (unlinked); it will be replaced by the link")
     dev = link.device()
     base = Remote(name=name, host=a.host, port=a.port, jump=a.jump, runtime=a.runtime, gpus=a.gpus,
-                  workdir=a.workdir, ssh_options=a.ssh_option or [], kex=a.kex).validate()
+                  workdir=a.workdir, ssh_options=a.ssh_option or [], kex=a.kex, via=a.via).validate()
+    if a.via:
+        via = st.get(a.via)
+        if via.is_local:
+            raise link.LinkError("--via takes an SSH remote")
+        updated = link.allow_jump(via, link.target_of(base))
+        if updated is not via:
+            st.remotes[via.name] = updated
+            st.save()
+            _say(f"{via.name} now lets this device through to {link.target_of(base)}")
     perms = _choose(f"Link this device ({dev['name']}) to {a.host}:", {}, a)
     if perms is None:
         print("cancelled")
@@ -135,7 +144,29 @@ def cmd_link_approve(a) -> int:
     ak = a.authorized_keys or (r.link or {}).get("authorized_keys")
     line = link.authorized_line(req["pub"], perms["compute"], perms["share"],
                                 {"id": req["id"], "name": req["name"]})
-    reply = link.make_reply(r, req, perms["compute"], perms["share"], ak)
+    via = row = None
+    if r.via:
+        via = remotes.Store.load().get(r.via)
+        if not via.link:
+            raise link.LinkError(f"{r.name} is reached through {via.name}, which isn't linked; "
+                                 "pairing through it needs it linked")
+        rows = link.parse_list(link.change_keys(
+            via, link.remote_script("list", via.link["device"], ak=via.link.get("authorized_keys")), a.identity))
+        row = next((x for x in rows if x["id"] == req["id"]), None)
+        if row is None:
+            raise link.LinkError(f"{req['name']} isn't linked to {via.name} yet: pair it with {via.name} first "
+                                 f"(lumy link request on it, then lumy link approve -r {via.name} here)")
+    reply = link.make_reply(r, req, perms["compute"], perms["share"], ak, via)
+    if row is not None:
+        hp = link.target_of(r)
+        if hp not in row["jump_to"]:
+            vline = link.authorized_line(row["key"], row["compute"], row["share"],
+                                         {"id": row["id"], "name": row["name"]}, jump_to=[*row["jump_to"], hp])
+            out = link.change_keys(via, link.remote_script("add", row["id"], vline,
+                                                           via.link.get("authorized_keys")), a.identity)
+            if "LUMY_OK" not in out:
+                raise link.LinkError(f"{via.name} did not confirm the key change")
+            _say(f"{via.name} now lets {req['name']} through to {hp}")
     out = link.change_keys(r, link.remote_script("add", req["id"], line, ak), a.identity)
     if "LUMY_OK" not in out:
         raise link.LinkError("the remote did not confirm the key change")
@@ -147,8 +178,8 @@ def cmd_link_approve(a) -> int:
 
 
 def cmd_link_accept(a) -> int:
-    st = remotes.Store.load()
     r, mode = link.accept_reply(_code_arg(a.reply, "reply"))
+    st = remotes.Store.load()          # after: pairing may have updated the hop in front
     st.remotes[r.name] = r
     if a.default or not st.default:
         st.default = r.name
@@ -190,7 +221,7 @@ def cmd_link_edit(a) -> int:
         print("unchanged")
         return 0
     pub = link.ensure_key(a.name, r.link.get("key_type", "ed25519"))
-    line = link.authorized_line(pub, perms["compute"], perms["share"])
+    line = link.authorized_line(pub, perms["compute"], perms["share"], jump_to=r.link.get("jump_to") or ())
     out = link.change_keys(r, link.remote_script("add", r.link["device"], line, r.link.get("authorized_keys")),
                            a.identity)
     if "LUMY_OK" not in out:
@@ -239,6 +270,13 @@ def cmd_link_rm(a) -> int:
         if "LUMY_OK" not in out:
             raise link.LinkError("the remote did not confirm; nothing removed here (--local-only to force)")
     link.close_master(r)
+    if r.via and r.via in st.remotes and not a.local_only:
+        hp = link.target_of(r)
+        if not any(o.via == r.via and o.name != r.name and link.target_of(o) == hp for o in st.remotes.values()):
+            try:
+                st.remotes[r.via] = link.allow_jump(st.remotes[r.via], hp, add=False)
+            except (link.LinkError, remotes.RemoteError, OSError) as e:
+                _say(f"could not take back the jump permission on {r.via}: {e}")
     for p in (link.key_path(a.name), link.key_path(a.name).with_suffix(".pub"), link.pin_file(a.name)):
         p.unlink(missing_ok=True)
     del st.remotes[a.name]
@@ -280,7 +318,8 @@ def register(sub) -> None:
     la.add_argument("host", help="user@host or an ~/.ssh/config alias")
     la.add_argument("--name")
     la.add_argument("--port", type=int)
-    la.add_argument("--jump")
+    la.add_argument("--via", metavar="REMOTE", help="reach it through another remote (chains: hop via hop)")
+    la.add_argument("--jump", help="ssh -J with your own ssh setup for that hop")
     la.add_argument("-o", "--ssh-option", action="append")
     la.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
     la.add_argument("--gpus", default="auto", choices=remotes.GPUS)

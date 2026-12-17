@@ -8,7 +8,8 @@
         host: me@gpu.example.org     # or an alias from ~/.ssh/config
         port: 22                     # optional
         identity: ~/.ssh/id_ed25519  # optional
-        jump: bastion.example.org    # optional, ssh -J
+        jump: bastion.example.org    # optional, ssh -J (your own ssh setup for that hop)
+        via: bastion                 # optional, another remote here: that hop uses its lumy settings
         runtime: auto                # auto | docker | podman | host
         gpus: auto                   # auto | all | none
         workdir: .lumy               # on the remote, relative to $HOME unless absolute
@@ -38,6 +39,7 @@ GPUS = ("auto", "all", "none")
 KEX_MODES = ("pq", "prefer", "classic")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _HOST = re.compile(r"^(?:[A-Za-z0-9._+-]+@)?[A-Za-z0-9._:\[\]-]+$")
+_HOSTPORT = re.compile(r"^[A-Za-z0-9._-]+:\d{1,5}$|^\[[0-9A-Fa-f:.]+\]:\d{1,5}$")
 _SSH_OPT = re.compile(r"^[A-Za-z]+=[^\s]+$")
 # Options that would run a command on this machine.
 _LOCAL_EXEC_OPTS = ("proxycommand", "localcommand", "permitlocalcommand", "knownhostscommand")
@@ -61,6 +63,7 @@ class Remote:
     images: dict[str, str] = field(default_factory=dict)
     link: dict | None = None          # set by `lumy link`: device id + what it may do
     kex: str = "pq"                   # see KEX_MODES
+    via: str | None = None            # another remote to hop through (chains)
 
     @property
     def is_local(self) -> bool:
@@ -81,6 +84,13 @@ class Remote:
             raise RemoteError(f"{self.name}: gpus must be one of {', '.join(GPUS)}")
         if not self.workdir or ".." in Path(self.workdir).parts or "\n" in self.workdir:
             raise RemoteError(f"{self.name}: bad workdir {self.workdir!r}")
+        if self.via is not None and (not _NAME.match(self.via) or self.via in (self.name, "local")):
+            raise RemoteError(f"{self.name}: via {self.via!r} must name another remote")
+        if self.via and self.jump:
+            raise RemoteError(f"{self.name}: use either via or jump, not both")
+        jt = (self.link or {}).get("jump_to") or []
+        if not (isinstance(jt, list) and all(isinstance(x, str) and _HOSTPORT.match(x) for x in jt)):
+            raise RemoteError(f"{self.name}: bad jump_to in link record")
         if self.kex not in KEX_MODES:
             raise RemoteError(f"{self.name}: kex must be one of {', '.join(KEX_MODES)}")
         for o in self.ssh_options:
@@ -108,7 +118,8 @@ class Remote:
     def to_dict(self) -> dict:
         d = {"host": self.host, "port": self.port, "identity": self.identity, "jump": self.jump,
              "runtime": self.runtime, "gpus": self.gpus, "workdir": self.workdir,
-             "ssh_options": self.ssh_options, "images": self.images, "link": self.link, "kex": self.kex}
+             "ssh_options": self.ssh_options, "images": self.images, "link": self.link, "kex": self.kex,
+             "via": self.via}
         defaults = Remote(name=self.name)
         return {k: v for k, v in d.items() if v not in (None, [], {}) and v != getattr(defaults, k)
                 or k == "host"}

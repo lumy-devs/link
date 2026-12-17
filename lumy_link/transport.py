@@ -55,6 +55,33 @@ def is_pq(kex: str) -> bool:
     return kex in PQ_KEX
 
 
+def via_chain(r: Remote, lookup=None) -> list[Remote]:
+    """The hops in front of r, nearest last."""
+    if lookup is None:
+        from .remotes import Store
+        lookup = Store.load().remotes.get
+    chain, seen, cur = [], {r.name}, r
+    while cur.via:
+        hop = lookup(cur.via)
+        if hop is None:
+            raise TransportError(f"{cur.name}: via {cur.via!r} is not a remote here (lumy remote ls)")
+        if hop.name in seen:
+            raise TransportError(f"{r.name}: via loop ({' -> '.join([*seen, hop.name])})")
+        seen.add(hop.name)
+        chain.insert(0, hop)
+        cur = hop
+    return chain
+
+
+def proxy_command(r: Remote, lookup=None) -> str:
+    """`ssh <hop's own options> -W %h:%p hop`; a hop with its own via nests the same way.
+    ssh expands % tokens in ProxyCommand, so literal ones are doubled."""
+    hop = via_chain(r, lookup)[-1]
+    args = ["ssh", *unshared(SshTransport(hop, lookup).ssh_opts()), "-o", "ClearAllForwardings=yes", "-T"]
+    q = shlex.join([a.replace("%", "%%") for a in args])
+    return f"{q} -W %h:%p -- {shlex.quote(hop.host.replace('%', '%%'))}"
+
+
 def unshared(opts: list[str]) -> list[str]:
     """The same options for a connection of its own (no ControlMaster reuse)."""
     out, skip = [], False
@@ -165,10 +192,11 @@ class LocalTransport(Transport):
 
 
 class SshTransport(Transport):
-    def __init__(self, remote: Remote):
+    def __init__(self, remote: Remote, lookup=None):
         if not shutil.which("ssh"):
             raise TransportError("ssh not found on this machine (install OpenSSH client)")
         self.remote = remote
+        self.lookup = lookup
         self.cm_dir = control_dir()
 
     def ssh_opts(self) -> list[str]:
@@ -181,6 +209,8 @@ class SshTransport(Transport):
             o += ["-i", os.path.expanduser(r.identity), "-o", "IdentitiesOnly=yes"]
         if r.jump:
             o += ["-J", r.jump]
+        if r.via:
+            o += ["-o", "ProxyCommand=" + proxy_command(r, self.lookup)]
         o += kex_options(r.kex, r.name)
         for opt in r.ssh_options:
             o += ["-o", opt]

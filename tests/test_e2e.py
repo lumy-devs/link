@@ -69,7 +69,8 @@ PidFile {d}/sshd.pid
 
 
 def _stop_sshd(d: Path) -> None:
-    subprocess.run(["kill", (d / "sshd.pid").read_text().strip()], check=False)
+    if (d / "sshd.pid").exists():
+        subprocess.run(["kill", (d / "sshd.pid").read_text().strip()], check=False)
     shutil.rmtree(d, ignore_errors=True)     # throwaway keys, workspaces, VS Code downloads
 
 
@@ -342,3 +343,70 @@ def test_pair_device_approved_by_another(plain_box):
     p = lumy(proj, "run", "-r", "lab", "--", "true", check=False, env=other)
     assert p.returncode != 0 and "Permission denied" in p.stderr
     assert ak.read_text().count("lumy-device:") == 1
+
+
+def _hop_sshd(authorize: Path, known_hosts: Path) -> tuple[Path, int]:
+    """Another key-only sshd on 127.0.0.1 accepting `authorize`; its host key appended to known_hosts."""
+    d = Path(subprocess.check_output(["mktemp", "-d", "/tmp/lumy-e2e.XXXX"], text=True).strip())
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / "hostkey")], check=True)
+    shutil.copy(authorize, d / "authorized_keys")
+    port = _free_port()
+    (d / "sshd_config").write_text(f"""Port {port}
+ListenAddress 127.0.0.1
+HostKey {d}/hostkey
+AuthorizedKeysFile {d}/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+UsePAM no
+StrictModes no
+PidFile {d}/sshd.pid
+""")
+    subprocess.run([SSHD, "-f", str(d / "sshd_config"), "-E", str(d / "sshd.log")], check=True)
+    with known_hosts.open("a") as f:
+        f.write(f"[127.0.0.1]:{port} {' '.join((d / 'hostkey.pub').read_text().split()[:2])}\n")
+    time.sleep(0.3)
+    return d, port
+
+
+def test_via_two_hops_and_pairing_through_them(plain_box):
+    """device -> b1 -> b2 -> target, each hop with its own device key, pinned host key and permissions."""
+    d, p1 = plain_box
+    kh = d / "known_hosts"
+    d2, p2 = _hop_sshd(d / "clientkey.pub", kh)
+    d3, p3 = _hop_sshd(d / "clientkey.pub", kh)
+    common = ["--yes", "--identity", str(d / "clientkey"), "-o", f"UserKnownHostsFile={kh}", "--runtime", "host"]
+    try:
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "b1", "--port", str(p1), *common,
+             "--authorized-keys", str(d / "authorized_keys"), "--workdir", str(d / "w1"))
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "b2", "--port", str(p2), "--via", "b1", *common,
+             "--authorized-keys", str(d2 / "authorized_keys"), "--workdir", str(d / "w2"))
+        assert f'permitopen="127.0.0.1:{p2}"' in (d / "authorized_keys").read_text()
+        lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "tgt", "--port", str(p3), "--via", "b2", *common,
+             "--authorized-keys", str(d3 / "authorized_keys"), "--workdir", str(d / "w3"))
+        assert f'permitopen="127.0.0.1:{p3}"' in (d2 / "authorized_keys").read_text()
+        assert "via b2" in lumy(d, "remote", "ls").stdout
+
+        proj = d / "proj"
+        proj.mkdir()
+        (proj / "f.txt").write_text("synced through two hops\n")
+        assert lumy(proj, "run", "-r", "tgt", "--", "cat", "f.txt").stdout == "synced through two hops\n"
+        assert (d / "w3" / "work").is_dir() and not (d / "w1" / "work").exists()
+
+        # A second device, paired hop by hop, with no login of its own anywhere.
+        other = {"LUMY_REMOTES": str(d / "cfg-b" / "remotes.yaml"), "XDG_CACHE_HOME": str(d / "c-b")}
+        for name, via in (("b1", None), ("b2", "b1"), ("tgt", "b2")):
+            code = lumy(d, "link", "request", name, env=other).stdout.strip()
+            reply = lumy(d, "link", "approve", code, "--yes", "-r", name).stdout.strip()
+            lumy(d, "link", "accept", reply, env=other)
+        assert lumy(proj, "run", "-r", "tgt", "--", "echo", "b-deep", env=other).stdout.strip() == "b-deep"
+        assert (d2 / "authorized_keys").read_text().count(f'permitopen="127.0.0.1:{p3}"') == 2
+
+        # Really through the hops: with b1 down a fresh connection to tgt fails.
+        subprocess.run(["kill", (d / "sshd.pid").read_text().strip()], check=False)
+        time.sleep(0.5)
+        fresh = {"XDG_CACHE_HOME": str(d / "c-fresh")}
+        assert lumy(proj, "run", "-r", "tgt", "--no-sync", "--", "true", check=False, env=fresh).returncode != 0
+    finally:
+        _stop_sshd(d2)
+        _stop_sshd(d3)

@@ -433,7 +433,7 @@ def test_authorized_keys_add_replace_list_remove(tmp_path):
     assert lines[0] == "ssh-ed25519 AAAAother someone@else" and len(lines) == 2
     rows = link.parse_list(_ak_run(link.remote_script("list", dev["id"], ak=str(ak))))
     assert rows == [{"id": dev["id"], "name": dev["name"], "type": "ssh-ed25519", "compute": False,
-                     "share": True, "restricted": True, "key": pub}]
+                     "share": True, "restricted": True, "key": pub, "jump_to": []}]
     _ak_run(link.remote_script("remove", dev["id"], ak=str(ak)))
     assert ak.read_text() == "ssh-ed25519 AAAAother someone@else\n"
     with pytest.raises(link.LinkError):
@@ -777,3 +777,42 @@ def test_pairing_request_expires(monkeypatch):
     monkeypatch.setattr(link.time, "time", lambda: 10**10)
     with pytest.raises(link.LinkError, match="over a day old"):
         link.accept_reply(_reply(req))
+
+
+# ------------------------------------------------------------- via (jump hops)
+
+def test_via_proxy_command_nests_and_escapes(monkeypatch):
+    monkeypatch.setattr(transport, "local_pq_kex", lambda: ("mlkem768x25519-sha256",))
+    hops = {"b1": remotes.Remote(name="b1", host="me@b1.example.org", identity="/k/b1%x"),
+            "b2": remotes.Remote(name="b2", host="me@b2.example.org", via="b1"),
+            "t": remotes.Remote(name="t", host="me@t.example.org", via="b2")}
+    pc = transport.proxy_command(hops["t"], hops.get)
+    assert pc.endswith("-W %h:%p -- me@b2.example.org")
+    inner = [a for a in shlex.split(pc) if a.startswith("ProxyCommand=")]
+    assert len(inner) == 1 and inner[0].endswith("-W %%h:%%p -- me@b1.example.org")   # expanded one level down
+    assert "/k/b1%%%%x" in inner[0]                       # literal % survives two expansions
+    assert "ControlPath=none" in pc and "KexAlgorithms=mlkem768x25519-sha256" in pc
+    assert [h.name for h in transport.via_chain(hops["t"], hops.get)] == ["b1", "b2"]
+    loop = {"a": remotes.Remote(name="a", host="h", via="b"), "b": remotes.Remote(name="b", host="h", via="a")}
+    with pytest.raises(transport.TransportError, match="loop"):
+        transport.via_chain(loop["a"], loop.get)
+    with pytest.raises(transport.TransportError, match="not a remote"):
+        transport.via_chain(remotes.Remote(name="x", host="h", via="nope"), {}.get)
+
+
+def test_via_validation():
+    for kw, msg in (({"via": "x", "jump": "j"}, "either via or jump"), ({"via": "self"}, "another remote"),
+                    ({"via": "a b"}, "another remote"),
+                    ({"link": {"compute": True, "share": True, "jump_to": ["h:22; x"]}}, "jump_to")):
+        with pytest.raises(remotes.RemoteError, match=msg):
+            remotes.Remote(name="self", host="h", **kw).validate()
+
+
+def test_jump_permission_in_key_line(tmp_path):
+    line = link.authorized_line("ssh-ed25519 " + "A" * 68, False, False, jump_to=["10.0.0.5:22", "[fd00::1]:2222"])
+    assert 'permitopen="10.0.0.5:22"' in line and 'permitopen="[fd00::1]:2222"' in line
+    assert line.startswith('restrict,port-forwarding,permitopen="127.0.0.1:*"')
+    with pytest.raises(link.LinkError):
+        link.authorized_line("ssh-ed25519 AAAA", True, True, jump_to=['x" ,command="sh'])
+    rows = link.parse_list("LUMY_KEY " + line)
+    assert rows[0]["jump_to"] == ["10.0.0.5:22", "[fd00::1]:2222"]

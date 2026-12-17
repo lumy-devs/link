@@ -101,6 +101,28 @@ works for the request it answers (nonce), once, within 24 hours. Revoking a
 device refuses its new connections at once; a session it already has open
 stays up until it disconnects (sshd checks keys only at login).
 
+### Through jump hosts
+
+A machine you can only reach through another one (or several) is linked
+`--via` the hop in front of it, which is itself a remote here:
+
+```bash
+lumy link add me@bastion.example.org --name bastion
+lumy link add me@10.0.0.5 --name gpu --via bastion      # 2 hops
+lumy link add me@10.1.0.9 --name inner --via gpu        # 3 hops; any depth
+```
+
+Every hop connects with its own device key, pinned host key and post-quantum
+key exchange (`ssh -W` through a ProxyCommand lumy builds from that remote).
+A linked hop only lets a device tunnel to its own loopback, so `--via` also
+adds `permitopen="10.0.0.5:22"` for exactly that target to this device's line
+on the hop; `lumy link rm gpu` takes it back. Hops can have compute off.
+Pairing works the same way, one hop at a time: pair `bastion`, then `gpu`
+(approving adds the permission for the new device on `bastion`).
+
+`--jump HOST` still passes `ssh -J` through for hops you reach with your own
+ssh setup; lumy's settings then apply to the last hop only.
+
 `lumy remote add` still exists for machines you'd rather reach with your own
 ssh setup; those have no per-device limits.
 

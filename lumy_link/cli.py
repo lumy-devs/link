@@ -47,7 +47,7 @@ def cmd_remote_add(a) -> int:
     st = remotes.Store.load()
     if a.name == "local":
         raise remotes.RemoteError("'local' is built in")
-    r = remotes.Remote(name=a.name, host=a.host, port=a.port, identity=a.identity, jump=a.jump,
+    r = remotes.Remote(name=a.name, host=a.host, port=a.port, identity=a.identity, jump=a.jump, via=a.via,
                        runtime=a.runtime, gpus=a.gpus, workdir=a.workdir, ssh_options=a.ssh_option or [],
                        kex=a.kex)
     st.remotes[a.name] = r.validate()
@@ -64,7 +64,7 @@ def cmd_remote_ls(a) -> int:
     for r in [*st.remotes.values(), remotes.LOCAL]:
         mark = "*" if r.name == st.default else " "
         where = r.host or "(this machine)"
-        extra = f" via {r.jump}" if r.jump else ""
+        extra = f" via {r.via or r.jump}" if (r.via or r.jump) else ""
         linked = (f"  linked: compute {'on' if r.link['compute'] else 'off'}, "
                   f"sharing {'on' if r.link['share'] else 'off'}") if r.link else ""
         kex = f" kex={r.kex}" if not r.is_local else ""
@@ -169,6 +169,8 @@ def cmd_remote_ssh_config(a) -> int:
             print(f"    IdentityFile {r.identity}\n    IdentitiesOnly yes")
         if r.jump:
             print(f"    ProxyJump {r.jump}")
+        if r.via:
+            print(f"    ProxyJump lumy-{r.via}")
         if r.kex != "classic" and transport.local_pq_kex():
             print(f"    KexAlgorithms {'^' if r.kex == 'prefer' else ''}{','.join(transport.local_pq_kex())}")
         for o in r.ssh_options:
@@ -711,7 +713,8 @@ def register(sub) -> None:
     ra.add_argument("host", help="user@host or an ~/.ssh/config alias")
     ra.add_argument("--port", type=int)
     ra.add_argument("--identity")
-    ra.add_argument("--jump", help="ssh -J bastion")
+    ra.add_argument("--via", metavar="REMOTE", help="reach it through another remote here (chains)")
+    ra.add_argument("--jump", help="ssh -J bastion (your own ssh setup for that hop)")
     ra.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
     ra.add_argument("--gpus", default="auto", choices=remotes.GPUS)
     ra.add_argument("--workdir", default=".lumy")
