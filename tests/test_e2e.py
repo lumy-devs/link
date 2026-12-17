@@ -342,3 +342,12 @@ def test_pair_device_approved_by_another(plain_box):
     p = lumy(proj, "run", "-r", "lab", "--", "true", check=False, env=other)
     assert p.returncode != 0 and "Permission denied" in p.stderr
     assert ak.read_text().count("lumy-device:") == 1
+
+
+def test_link_add_explains_a_server_without_passwords(plain_box):
+    d, port = plain_box
+    p = lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "nopw", "--port", str(port), "--yes",
+             "-o", f"UserKnownHostsFile={d}/known_hosts", "-o", "IdentityFile=/dev/null",
+             "--authorized-keys", str(d / "authorized_keys"), check=False)
+    assert p.returncode == 1
+    assert "doesn't accept passwords, only: publickey" in p.stderr and "lumy link request nopw" in p.stderr

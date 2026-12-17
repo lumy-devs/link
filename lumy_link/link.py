@@ -266,11 +266,31 @@ def bootstrap_remote(r: Remote, identity: str | None = None) -> Remote:
     return replace(r, identity=identity, ssh_options=pinned_options(r.name, r.ssh_options, "ask"))
 
 
+def auth_methods(r: Remote, identity: str | None = None) -> list[str] | None:
+    """What the server offers before any login attempt, e.g. ['publickey', 'password']."""
+    t = OwnConnection(bootstrap_remote(r, identity))
+    argv = ["ssh", *t.ssh_opts(), "-o", "BatchMode=yes", "-o", "PreferredAuthentications=none",
+            "-T", "--", r.host, "true"]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20,
+                           check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"Permission denied \(([^)]*)\)", p.stderr)
+    return m.group(1).split(",") if m else None
+
+
 def run_bootstrap(r: Remote, script: str, identity: str | None = None) -> str:
     t = OwnConnection(bootstrap_remote(r, identity))
     p = t.run(script, check=False, stdout_only=True)
     if p.returncode != 0:
-        raise TransportError(f"could not log in to {r.host} to change its keys (exit {p.returncode})")
+        msg = f"could not log in to {r.host} to change its keys (exit {p.returncode})"
+        methods = auth_methods(r, identity)
+        if methods is not None and not {"password", "keyboard-interactive"} & set(methods):
+            msg += (f". It doesn't accept passwords, only: {', '.join(methods)}. Log in once with a key it "
+                    f"already trusts (--identity ~/.ssh/KEY), or have a linked device approve this one "
+                    f"(lumy link request {r.name})")
+        raise TransportError(msg)
     return p.stdout.decode(errors="replace")
 
 
