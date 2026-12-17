@@ -815,9 +815,9 @@ def test_checklist_redraw_in_a_narrow_terminal():
     assert "RESULT [True, False]" in text
     frames = re.split(r"\x1b\[(\d+)A", text.split("RESULT")[0])
     # frames = [frame0, up0, frame1, up1, ...]: each move up must equal the rows the frame before used.
-    for prev, up in zip(frames[0::2], frames[1::2], strict=False):
+    for prev, up in zip(frames[::2], frames[1:][::2], strict=False):
         assert int(up) == prev.count("\r\n"), (up, prev)
-    for frame in frames[0::2]:
+    for frame in frames[::2]:
         for line in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame).split("\r\n"):
             assert len(line) < 40, line                  # nothing left for the terminal to wrap
 
