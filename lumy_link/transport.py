@@ -82,6 +82,29 @@ def proxy_command(r: Remote, lookup=None) -> str:
     return f"{q} -W %h:%p -- {shlex.quote(hop.host.replace('%', '%%'))}"
 
 
+def config_problem(opts: list[str], host: str) -> str | None:
+    """A hint if ssh refuses to start because of the ssh config itself."""
+    try:
+        p = subprocess.run(["ssh", "-G", *opts, "--", host], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode == 0:
+        return None
+    m = re.search(r"^(\S+): line (\d+): Bad configuration option: (\S+)", p.stderr, re.MULTILINE)
+    if m:
+        f, line, opt = m.groups()
+        try:                              # ssh reports it lowercased; name it as written
+            written = Path(f).expanduser().read_text().splitlines()[int(line) - 1].split()[0].split("=")[0]
+            opt = written if written.lower() == opt.lower() else opt
+        except (OSError, IndexError, ValueError):
+            pass
+        return (f"{f} line {line}: this ssh doesn't know {opt!r} (an option from another OpenSSH, e.g. "
+                f"macOS's UseKeychain). Add `IgnoreUnknown {opt}` as the first line of {f}")
+    first = p.stderr.strip().splitlines()[:1]
+    return f"ssh rejects its config: {first[0]}" if first else None
+
+
 def unshared(opts: list[str]) -> list[str]:
     """The same options for a connection of its own (no ControlMaster reuse)."""
     out, skip = [], False
@@ -234,6 +257,9 @@ class SshTransport(Transport):
         argv = self.ssh_argv(script, tty=tty, forwards=forwards)
         p = subprocess.run(argv, check=False, **_stdin(input, stdin), **_capture(capture, stdout_only))
         if p.returncode == 255 and check:
+            cfg = config_problem(self.ssh_opts(), self.remote.host)
+            if cfg:
+                raise TransportError(cfg)
             raise TransportError(f"ssh to {self.remote.host} failed (exit 255)"
                                  + (f": {p.stderr.decode(errors='replace').strip()}" if p.stderr else "")
                                  + self._kex_hint())

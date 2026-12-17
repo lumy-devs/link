@@ -410,3 +410,12 @@ def test_via_two_hops_and_pairing_through_them(plain_box):
     finally:
         _stop_sshd(d2)
         _stop_sshd(d3)
+
+
+def test_link_add_explains_a_server_without_passwords(plain_box):
+    d, port = plain_box
+    p = lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "nopw", "--port", str(port), "--yes",
+             "-o", f"UserKnownHostsFile={d}/known_hosts", "-o", "IdentityFile=/dev/null",
+             "--authorized-keys", str(d / "authorized_keys"), check=False)
+    assert p.returncode == 1
+    assert "doesn't accept passwords, only: publickey" in p.stderr and "lumy link request nopw" in p.stderr

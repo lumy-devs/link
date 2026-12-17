@@ -816,3 +816,63 @@ def test_jump_permission_in_key_line(tmp_path):
         link.authorized_line("ssh-ed25519 AAAA", True, True, jump_to=['x" ,command="sh'])
     rows = link.parse_list("LUMY_KEY " + line)
     assert rows[0]["jump_to"] == ["10.0.0.5:22", "[fd00::1]:2222"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs a pty")
+def test_checklist_redraw_in_a_narrow_terminal():
+    """Lines wider than the terminal wrap; the redraw must still land exactly on the old frame."""
+    import fcntl
+    import pty
+    import struct
+    import sys
+    import termios
+    import time
+    long = ["Compute: run code, shells and containers there (lumy up / run)",
+            "Device sharing: publish this device's ports there (reverse tunnels)"]
+    code = ("from lumy_link.checklist import checklist; "
+            f"print('RESULT', checklist('Link this device (a-rather-long-device-name) to me@gpu.example.org:', "
+            f"{long!r}, [True, True]))")
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, "-c", code])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+    out = b""
+    for keys in (b"\x1b[B", b" ", b"\x1b[A", b"\r"):
+        time.sleep(0.4)
+        os.write(fd, keys)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    os.waitpid(pid, 0)
+    text = out.decode(errors="replace")
+    assert "RESULT [True, False]" in text
+    frames = re.split(r"\x1b\[(\d+)A", text.split("RESULT")[0])
+    # frames = [frame0, up0, frame1, up1, ...]: each move up must equal the rows the frame before used.
+    for prev, up in zip(frames[::2], frames[1:][::2], strict=False):
+        assert int(up) == prev.count("\r\n"), (up, prev)
+    for frame in frames[::2]:
+        for line in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame).split("\r\n"):
+            assert len(line) < 40, line                  # nothing left for the terminal to wrap
+
+
+def test_fit_wraps_items_under_their_text():
+    rows = checklist.fit(["Title that is quite long for a narrow terminal window",
+                          "  > [x] 2. Device sharing: publish this device's ports there (reverse tunnels)", ""], 40)
+    assert all(len(r) < 40 for r in rows) and rows[-1] == ""
+    item = [r for r in rows if r.startswith(("  > [x] 2.", "           "))]
+    assert len(item) >= 2 and all(r.startswith("           ") for r in item[1:])
+
+
+def test_config_problem_names_the_fix(tmp_path):
+    cfg = tmp_path / "config"
+    cfg.write_text("Host *\n    UseKeychain yes\n")
+    hint = transport.config_problem(["-F", str(cfg)], "h.example.org")
+    assert "line 2" in hint and "IgnoreUnknown UseKeychain" in hint
+    cfg.write_text("IgnoreUnknown UseKeychain\nHost *\n    UseKeychain yes\n")
+    assert transport.config_problem(["-F", str(cfg)], "h.example.org") is None

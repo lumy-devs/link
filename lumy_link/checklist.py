@@ -8,8 +8,10 @@ option that is on by default stays on.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
+import textwrap
 from dataclasses import dataclass, field
 
 UP, DOWN = ("\x1b[A", "k"), ("\x1b[B", "j")
@@ -79,12 +81,30 @@ def _lines(title: str, labels: list[str], st: State, height: int) -> list[str]:
     return out
 
 
-def _render(lines: list[str], first: bool, out) -> None:
-    if not first:
-        out.write(f"\x1b[{len(lines)}A")
+_ITEM = re.compile(r"^\s*[> ] \[[x ]\] \d+\. ")
+
+
+def fit(lines: list[str], width: int) -> list[str]:
+    """Wrap to the terminal ourselves: rows the terminal wraps would throw the redraw off."""
+    width = max(width - 1, 10)
+    rows = []
     for line in lines:
-        out.write("\x1b[2K" + line + "\n")
+        m = _ITEM.match(line)
+        indent = " " * (m.end() if m else len(line) - len(line.lstrip()))
+        rows += textwrap.wrap(line, width, subsequent_indent=indent, drop_whitespace=False,
+                              break_on_hyphens=False) or [""]
+    return [r.rstrip() for r in rows]
+
+
+def _render(lines: list[str], prev_rows: int, out) -> int:
+    rows = fit(lines, shutil.get_terminal_size().columns)
+    if prev_rows:
+        out.write(f"\x1b[{prev_rows}A\r")
+    out.write("\x1b[J")                        # clear the old frame, however tall it was
+    for row in rows:
+        out.write(row + "\n")
     out.flush()
+    return len(rows)
 
 
 def checklist(title: str, labels: list[str], defaults: list[bool],
@@ -105,13 +125,13 @@ def checklist(title: str, labels: list[str], defaults: list[bool],
     try:
         tty.setraw(fd)
         out.write("\x1b[?25l")                # hide cursor
-        _render(_lines(title, labels, st, height), True, out)
+        shown = _render(_lines(title, labels, st, height), 0, out)
         while True:
             key = os.read(fd, 8).decode(errors="ignore")
             res = step(st, key)
             if res == "cancel":
                 return None
-            _render(_lines(title, labels, st, height), False, out)
+            shown = _render(_lines(title, labels, st, height), shown, out)
             if res == "done":
                 return st.checked
     finally:
