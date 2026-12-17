@@ -26,6 +26,47 @@ Nothing has to be installed on the remote except `sshd` and either docker or
 podman. Without a container runtime, uv, conda/micromamba and pip
 environments are created directly on the host instead.
 
+## Which command for what
+
+| Command | What it does | Typically |
+|---|---|---|
+| `lumy link` | Pairs *this device* with a machine, once: a key of its own there, the machine's host key pinned here, and what this device may do (compute, sharing). | first, once per device and machine |
+| `lumy remote` | The machines lumy knows, linked or not: list, set the default, check what they have. `remote add` stores one you reach with your own ssh setup instead (no per-device limits). | now and then |
+| `lumy up` | Your project there: sync, build or reuse its environment, then a shell inside it. | starting work |
+| `lumy run` | The same, for one command; `-d` leaves it running as a job. | training, tests |
+| `lumy code` | The same, with VS Code in the browser running inside the environment. | editing |
+| `lumy shell` | A shell in the environment as it already is: no sync, no build. | a quick look |
+| `lumy tunnel` | Only port forwards between this device and the machine, no project. | a notebook, a database, a web UI on it |
+| `lumy share` | The other way round: one port of this device, reachable on the machine. | let the machine call a local server |
+
+`up`, `run` and `code` all copy the project first; `shell` and `tunnel` never
+touch files. Everything except `link` and `remote` needs compute or sharing
+switched on for this device (`lumy link edit NAME`).
+
+```bash
+# once
+lumy link add me@gpu.example.org --name gpu
+lumy link add me@inner.example.org --via me@login.example.org   # only reachable through a login node
+lumy remote default gpu
+
+# a project, here or anywhere
+lumy up                                   # the project you're in
+lumy up ~/src/thesis                      # another one, without cd
+lumy code ~/src/thesis/paper              # VS Code opened at a subfolder
+lumy run -C ~/src/thesis -r inner -- pytest -x
+lumy shell                                # back into the running env
+
+# only the network
+lumy tunnel open gpu -L 8888              # its localhost:8888 on yours
+lumy tunnel open gpu -L 15432:db:5432 --background
+lumy share 3000                           # your :3000 on gpu's localhost:3000
+```
+
+A PATH (`up`, `code`, `shell`) or `-C DIR` (any command, before or after its
+name) works as if you had `cd`ed there: lumy finds the project around it (git
+top level, else the nearest environment file) and starts the shell, command or
+VS Code in that folder.
+
 ## Linking a device
 
 `lumy link add USER@HOST` pairs *this* device with a machine:
@@ -192,20 +233,20 @@ remote (`--gpus all`, or CDI on podman); force with `--gpus all|none`.
 | `lumy remote add NAME USER@HOST [--port --identity --jump --runtime --gpus --workdir -o K=V]` | store an unlinked remote in `~/.config/lumy/remotes.yaml` (mode 600) |
 | `lumy remote check [NAME]` | CPUs, RAM, disk, runtime, tools, GPUs |
 | `lumy remote ssh-config` | `Host lumy-NAME` blocks for `~/.ssh/config`, so VS Code Remote-SSH, JetBrains Gateway or plain `ssh` reach the same machines |
-| `lumy up [--no-shell]` | sync, ensure, shell (or just get ready) |
-| `lumy shell` | shell in the env, no sync |
+| `lumy up [PATH] [--no-shell]` | sync, ensure, shell (or just get ready) |
+| `lumy shell [PATH]` | shell in the env, no sync |
 | `lumy run [-d] [--pull PATH] -- CMD` | sync, ensure, run; `-d` returns a job id |
 | `lumy jobs` / `lumy logs JOB [-f]` | detached runs; `logs -f` exits with the job's exit code |
 | `lumy pull PATH…` | copy results back from the remote workspace |
 | `lumy folders [--show\|--all\|--skip F\|--sync F]`, `up/run --pick` | which top-level folders sync (checkboxes, all on) |
-| `lumy code [--stop]`, `lumy up --code` | VS Code in the browser, in the env, over the link |
+| `lumy code [PATH] [--stop]`, `lumy up --code` | VS Code in the browser, in the env, over the link |
 | `lumy ports` | container port → remote loopback port |
 | `lumy status [--all]` / `lumy down [--rm\|--purge]` | containers; stop, remove (+ images), or also delete the remote copy |
 | `lumy tunnel open [REMOTE] -L 8888 -L 9000:8888 -L 15432:db:5432 -R 3000 -D 1080 [--project] [--background]` | standalone tunnels that reconnect with backoff; `--project` adds this project's container ports |
 | `lumy tunnel ls` / `lumy tunnel stop NAME\|--all` | background tunnels |
 | `eval "$(lumy activate)"` / `deactivate` | wrap `python python3 pip uv pytest ipython jupyter` (or `--commands`) plus `lx CMD…` to run remotely; prompt shows `(lumy:REMOTE)` |
 
-Flags shared by `up`, `shell` and `run`: `-r REMOTE`, `--root`, `--spec`,
+Flags shared by `up`, `shell` and `run`: `-r REMOTE`, `-C DIR`, `--root`, `--spec`,
 `--python`, `-p PORT`, `-e K=V` (or `-e K` to pass a local value), `--gpus`,
 `--cpus`, `--memory`, `--trust`, `--delete`.
 

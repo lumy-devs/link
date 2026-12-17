@@ -920,3 +920,17 @@ def test_drop_hop_logs_in_only_while_the_hop_key_still_works(monkeypatch, tmp_pa
     monkeypatch.setattr(link, "verify", lambda r: "tunnel-only")
     link_cli._drop_hop(hop, None)
     assert len(logins) == 1 and "lumy-device:" in logins[0]
+
+
+def test_path_argument_and_dash_c_change_directory(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "cmd_up", lambda a: seen.append((Path.cwd(), a.explicit_dir)) or 0)
+    monkeypatch.setattr(cli, "cmd_shell", lambda a: seen.append((Path.cwd(), a.explicit_dir)) or 0)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert cli.main(["up", str(tmp_path / "a"), "--no-shell"]) == 0
+    assert cli.main(["-C", str(tmp_path / "b"), "shell"]) == 0
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["up", "--no-shell"]) == 0
+    assert seen == [(tmp_path / "a", True), (tmp_path / "b", True), (tmp_path, False)]

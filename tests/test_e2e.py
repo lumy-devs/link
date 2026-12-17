@@ -488,3 +488,19 @@ def test_pass_through_with_its_own_authorized_keys(plain_box):
         assert "lumy-device:" not in (d2 / "authorized_keys").read_text()
     finally:
         _stop_sshd(d2)
+
+
+def test_project_by_path_instead_of_cd(plain_box):
+    d, port = plain_box
+    lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "box", "--port", str(port), "--yes",
+         "--identity", str(d / "clientkey"), "-o", f"UserKnownHostsFile={d}/known_hosts",
+         "--authorized-keys", str(d / "authorized_keys"), "--runtime", "host", "--workdir", str(d / "w"))
+    proj = d / "proj"
+    (proj / "sub").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    (proj / "sub" / "f.txt").write_text("from sub\n")
+    assert lumy(d, "run", "-C", str(proj / "sub"), "--", "cat", "f.txt").stdout == "from sub\n"
+    assert lumy(d, "-C", str(proj), "run", "--", "cat", "sub/f.txt").stdout == "from sub\n"
+    lumy(d, "up", str(proj / "sub"), "--no-shell")
+    assert [p.parent.name for p in (d / "w" / "work").glob("*/sub/f.txt")] == ["sub"]
+    assert "not a folder" in lumy(d, "up", str(proj / "nope"), check=False).stderr
