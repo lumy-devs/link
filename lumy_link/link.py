@@ -55,7 +55,7 @@ from pathlib import Path
 import yaml
 
 from .remotes import _HOST, _NAME, Remote, RemoteError, store_path
-from .transport import SshTransport, TransportError, unshared
+from .transport import SshTransport, TransportError, config_problem, unshared
 
 PERMS = (
     ("compute", "Compute: run code, shells and containers there (lumy up / run)"),
@@ -285,6 +285,9 @@ def run_bootstrap(r: Remote, script: str, identity: str | None = None) -> str:
     p = t.run(script, check=False, stdout_only=True)
     if p.returncode != 0:
         msg = f"could not log in to {r.host} to change its keys (exit {p.returncode})"
+        cfg = config_problem(t.ssh_opts(), r.host)
+        if cfg:
+            raise TransportError(f"{msg}: {cfg}")
         methods = auth_methods(r, identity)
         if methods is not None and not {"password", "keyboard-interactive"} & set(methods):
             msg += (f". It doesn't accept passwords, only: {', '.join(methods)}. Log in once with a key it "

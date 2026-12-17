@@ -828,3 +828,12 @@ def test_fit_wraps_items_under_their_text():
     assert all(len(r) < 40 for r in rows) and rows[-1] == ""
     item = [r for r in rows if r.startswith(("  > [x] 2.", "           "))]
     assert len(item) >= 2 and all(r.startswith("           ") for r in item[1:])
+
+
+def test_config_problem_names_the_fix(tmp_path):
+    cfg = tmp_path / "config"
+    cfg.write_text("Host *\n    UseKeychain yes\n")
+    hint = transport.config_problem(["-F", str(cfg)], "h.example.org")
+    assert "line 2" in hint and "IgnoreUnknown UseKeychain" in hint
+    cfg.write_text("IgnoreUnknown UseKeychain\nHost *\n    UseKeychain yes\n")
+    assert transport.config_problem(["-F", str(cfg)], "h.example.org") is None
