@@ -400,7 +400,7 @@ def test_via_two_hops_and_pairing_through_them(plain_box):
         other = {"LUMY_REMOTES": str(d / "cfg-b" / "remotes.yaml"), "XDG_CACHE_HOME": str(d / "c-b")}
         for name, via in (("b1", None), ("b2", "b1"), ("tgt", "b2")):
             code = lumy(d, "link", "request", name, env=other).stdout.strip()
-            reply = lumy(d, "link", "approve", code, "--yes", "-r", name).stdout.strip()
+            reply = lumy(d, "link", "approve", code, "--yes").stdout.strip()
             lumy(d, "link", "accept", reply, env=other)
         assert lumy(proj, "run", "-r", "tgt", "--", "echo", "b-deep", env=other).stdout.strip() == "b-deep"
         assert (d2 / "authorized_keys").read_text().count(f'permitopen="127.0.0.1:{p3}"') == 2

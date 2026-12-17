@@ -440,7 +440,8 @@ def make_request(name: str, key_type: str = "ed25519", passphrase: bool = False)
     f = d / f"{name}.yaml"
     f.write_text(yaml.safe_dump({"nonce": nonce, "key_type": key_type, "created": int(time.time())}))
     os.chmod(f, 0o600)
-    code = _encode(REQUEST_PREFIX, {"id": dev["id"], "name": dev["name"], "pub": pub, "nonce": nonce})
+    code = _encode(REQUEST_PREFIX, {"id": dev["id"], "name": dev["name"], "pub": pub, "nonce": nonce,
+                                    "for": name})
     return code, fingerprint(pub)
 
 
@@ -448,7 +449,8 @@ def parse_request(code: str) -> dict:
     r = _decode(REQUEST_PREFIX, code)
     ok = (isinstance(r.get("id"), str) and _ID.match(r["id"]) and isinstance(r.get("name"), str)
           and _DEVNAME.match(r["name"]) and isinstance(r.get("pub"), str) and _DEVICE_PUB.match(r["pub"])
-          and isinstance(r.get("nonce"), str) and _NONCE.match(r["nonce"]))
+          and isinstance(r.get("nonce"), str) and _NONCE.match(r["nonce"])
+          and (r.get("for") is None or isinstance(r["for"], str) and _NAME.match(r["for"])))
     if not ok:
         raise LinkError("the pairing code is not valid")
     r["fingerprint"] = fingerprint(r["pub"])

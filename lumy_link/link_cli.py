@@ -152,13 +152,35 @@ def cmd_link_request(a) -> int:
     return 0
 
 
+def _approve_target(st, req: dict, chosen: str | None) -> Remote:
+    """-r, else the name the new device asked for, else the default, else the only linked one, else ask."""
+    if chosen:
+        return st.get(chosen)
+    linked = sorted(n for n, r in st.remotes.items() if r.link and not r.link.get("hop_for"))
+    for name in (req.get("for"), st.default):
+        if name in linked:
+            return st.remotes[name]
+    if len(linked) == 1:
+        return st.remotes[linked[0]]
+    if not linked:
+        raise link.LinkError("this device isn't linked to any machine, so it can't let another one in")
+    if not sys.stdin.isatty():
+        raise link.LinkError(f"which machine? pass -r NAME (linked here: {', '.join(linked)})")
+    for i, n in enumerate(linked, 1):
+        print(f"  {i}. {n}  ({st.remotes[n].host})", file=sys.stderr)
+    pick = input(f"Let {req['name']} into which one? [1-{len(linked)}] ").strip()
+    if not pick.isdigit() or not 1 <= int(pick) <= len(linked):
+        raise link.LinkError("no machine chosen")
+    return st.remotes[linked[int(pick) - 1]]
+
+
 def cmd_link_approve(a) -> int:
     req = link.parse_request(_code_arg(a.code, "pairing code"))
     if req["id"] == link.device()["id"]:
         raise link.LinkError("that code is from this device")
-    r = remotes.Store.load().get(a.remote)
-    if r.is_local:
-        raise link.LinkError("approve on an SSH remote (-r NAME)")
+    r = _approve_target(remotes.Store.load(), req, a.remote)
+    if r.is_local or not r.link:
+        raise link.LinkError(f"{r.name} isn't linked from this device (lumy link ls)")
     print(f"device {req['name']} ({req['id']}) asks for access to {r.name} ({r.host})\n"
           f"  key {req['fingerprint']}\n  compare it with what that device printed", file=sys.stderr)
     if not a.yes:

@@ -127,12 +127,18 @@ the default.
 
 ### Pairing a device from another device
 
-A device with no login of its own gets in only when a device that is already
-linked approves it:
+You only need this when the new device *can't* log in by itself. If it has the
+password or a key the machine accepts, `lumy link add` on that device does the
+same with no second device involved, and approval would protect nothing: whoever
+holds the password can add keys anyway. Pairing is for the other cases:
+machines that only take keys (no passwords), a phone or shared computer you
+don't want to type the password on, or a login (2FA, hardware key) only your
+main device has. Then the new device gets in only when a linked device approves it:
 
 ```bash
 new$      lumy link request gpu     # prints a code and this device's key fingerprint
 linked$   lumy link approve         # paste the code; compare the fingerprint; tick permissions
+                                    # (it knows the machine from the code; -r NAME to choose another)
 new$      lumy link accept          # paste the reply
 ```
 

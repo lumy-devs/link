@@ -934,3 +934,25 @@ def test_path_argument_and_dash_c_change_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert cli.main(["up", "--no-shell"]) == 0
     assert seen == [(tmp_path / "a", True), (tmp_path / "b", True), (tmp_path, False)]
+
+
+def test_approve_finds_the_machine_without_r(monkeypatch, tmp_path):
+    from lumy_link import link_cli
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / "remotes.yaml"))
+    rec = link.link_record(link.device()["id"], True, True, "ed25519", None)
+    st = remotes.Store.load()
+    for n in ("gpu", "lab"):
+        st.remotes[n] = remotes.Remote(name=n, host=f"u@{n}.example.org", link=rec).validate()
+    st.remotes["lab-hop"] = remotes.Remote(name="lab-hop", host="u@login.example.org",
+                                           link={**rec, "hop_for": "lab"}).validate()
+    pick = link_cli._approve_target
+    assert pick(st, {"for": "lab", "name": "phone"}, None).name == "lab"
+    assert pick(st, {"for": "lab", "name": "phone"}, "gpu").name == "gpu"
+    st.default = "gpu"
+    assert pick(st, {"for": "other", "name": "phone"}, None).name == "gpu"
+    st.default = None
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    with pytest.raises(link.LinkError, match="gpu, lab"):
+        pick(st, {"name": "phone"}, None)
+    del st.remotes["gpu"]
+    assert pick(st, {"name": "phone"}, None).name == "lab"
