@@ -1,0 +1,337 @@
+"""`lumy link` and `lumy share`: pair this device with a machine, per-device permissions.
+
+    lumy link add USER@HOST [--name N] [--port P] [--jump J] [--identity LOGIN_KEY] [-o K=V]
+                  [--no-compute] [--no-share] [--yes] [--key-type ed25519|ed25519-sk] [--passphrase]
+                  [--authorized-keys PATH] [--runtime R] [--gpus G] [--workdir W] [--default]
+    lumy link ls
+    lumy link edit NAME [--compute/--no-compute] [--share/--no-share] [--yes]
+    lumy link devices NAME              every device linked to that account (this one marked)
+    lumy link revoke NAME DEVICE_ID     unlink another device
+    lumy link rm NAME [--local-only]    unlink this device (removes its key there and here)
+    lumy link request NAME              new device: print a pairing code (no login needed)
+    lumy link approve [CODE] [-r NAME]  linked device: let that device in, print a reply
+    lumy link accept [REPLY]            new device: finish pairing
+    lumy share PORT [--as REMOTE_PORT] [-r NAME] [--background]
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from dataclasses import replace
+
+from . import checklist, link, remotes, tunnel
+from .remotes import Remote
+
+
+def _say(msg: str) -> None:
+    print(f"lumy: {msg}", file=sys.stderr, flush=True)
+
+
+def _choose(title: str, current: dict, a) -> dict | None:
+    """Checkboxes, all on by default; flags or --yes skip the question."""
+    vals = {k: current.get(k, True) for k, _ in link.PERMS}
+    for k, _ in link.PERMS:
+        flag = getattr(a, k, None)
+        if flag is not None:
+            vals[k] = flag
+    if a.yes or any(getattr(a, k, None) is not None for k, _ in link.PERMS):
+        return vals
+    res = checklist.checklist(title, [label for _, label in link.PERMS], [vals[k] for k, _ in link.PERMS])
+    if res is None:
+        return None
+    return {k: v for (k, _), v in zip(link.PERMS, res, strict=True)}
+
+
+def _describe(compute: bool, share: bool) -> str:
+    return (f"tunnels to its loopback; compute {'on' if compute else 'off'}; "
+            f"sharing {'on' if share else 'off'}")
+
+
+def cmd_link_add(a) -> int:
+    st = remotes.Store.load()
+    name = a.name or a.host.rpartition("@")[2].split(".")[0].lower()
+    if name == "local":
+        raise link.LinkError("'local' is built in; pass --name")
+    if name in st.remotes and st.remotes[name].link is None and not a.yes:
+        _say(f"remote {name!r} exists (unlinked); it will be replaced by the link")
+    dev = link.device()
+    base = Remote(name=name, host=a.host, port=a.port, jump=a.jump, runtime=a.runtime, gpus=a.gpus,
+                  workdir=a.workdir, ssh_options=a.ssh_option or [], kex=a.kex).validate()
+    perms = _choose(f"Link this device ({dev['name']}) to {a.host}:", {}, a)
+    if perms is None:
+        print("cancelled")
+        return 1
+
+    # 1. Pin the host key ssh already trusts (or let the login below ask, once).
+    seeded = link.seed_pins(replace(base, identity=a.identity), f"lumy-{name}", link.pin_file(name))
+    if not seeded:
+        _say("no known host key for it yet: ssh will show its fingerprint; compare before accepting")
+    # 2. This device's key.
+    pub = link.ensure_key(name, a.key_type, a.passphrase)
+    line = link.authorized_line(pub, perms["compute"], perms["share"])
+    # 3. Install it with one normal login.
+    _say(f"logging in to {a.host} once to install this device's key")
+    out = link.run_bootstrap(base, link.remote_script("add", dev["id"], line, a.authorized_keys), a.identity)
+    if "LUMY_OK" not in out:
+        raise link.LinkError("the remote did not confirm the key change")
+    # 4. Store the remote with only that key and the pinned host key.
+    r = replace(base, identity=str(link.key_path(name)),
+                ssh_options=link.pinned_options(name, base.ssh_options, "yes"),
+                link=link.link_record(dev["id"], perms["compute"], perms["share"], a.key_type,
+                                      a.authorized_keys)).validate()
+    link.close_master(r)
+    mode = link.verify(r)
+    st.remotes[name] = r
+    if a.default or not st.default:
+        st.default = name
+    st.save()
+    print(f"linked {dev['name']} -> {name} ({a.host}): {_describe(perms['compute'], perms['share'])}")
+    print(f"  key {link.key_path(name)} (only on this device); host key pinned in {link.pin_file(name)}")
+    if mode == "compute":
+        print(f"  next: cd your-project && lumy up -r {name}")
+    else:
+        print(f"  next: lumy tunnel open {name} -L PORT")
+    return 0
+
+
+def _code_arg(value: str | None, what: str) -> str:
+    if value and value != "-":
+        return value
+    if sys.stdin.isatty():
+        print(f"paste the {what}, then Enter:", file=sys.stderr)
+        return input().strip()
+    return sys.stdin.read().strip()
+
+
+def cmd_link_request(a) -> int:
+    code, fp = link.make_request(a.name, a.key_type, a.passphrase)
+    dev = link.device()
+    _say("on a device already linked to the machine, run:  lumy link approve   and paste:")
+    print(code, flush=True)
+    _say(f"it will show {dev['name']} ({dev['id']}) and key {fp}: approve only if that matches")
+    _say("then run here:  lumy link accept   and paste the reply (valid for 24 h)")
+    return 0
+
+
+def cmd_link_approve(a) -> int:
+    req = link.parse_request(_code_arg(a.code, "pairing code"))
+    if req["id"] == link.device()["id"]:
+        raise link.LinkError("that code is from this device")
+    r = remotes.Store.load().get(a.remote)
+    if r.is_local:
+        raise link.LinkError("approve on an SSH remote (-r NAME)")
+    print(f"device {req['name']} ({req['id']}) asks for access to {r.name} ({r.host})\n"
+          f"  key {req['fingerprint']}\n  compare it with what that device printed", file=sys.stderr)
+    if not a.yes:
+        if not sys.stdin.isatty():
+            raise link.LinkError("approving needs a terminal or --yes")
+        if input("Is it the same? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("not approved")
+            return 1
+    perms = _choose(f"What may {req['name']} do on {r.name}?", {}, a)
+    if perms is None:
+        print("cancelled")
+        return 1
+    ak = a.authorized_keys or (r.link or {}).get("authorized_keys")
+    line = link.authorized_line(req["pub"], perms["compute"], perms["share"],
+                                {"id": req["id"], "name": req["name"]})
+    reply = link.make_reply(r, req, perms["compute"], perms["share"], ak)
+    out = link.change_keys(r, link.remote_script("add", req["id"], line, ak), a.identity)
+    if "LUMY_OK" not in out:
+        raise link.LinkError("the remote did not confirm the key change")
+    _say(f"approved {req['name']} on {r.name}: {_describe(perms['compute'], perms['share'])}")
+    _say(f"on {req['name']}, run:  lumy link accept   and paste:")
+    print(reply, flush=True)
+    _say(f"undo any time: lumy link revoke {r.name} {req['id']}")
+    return 0
+
+
+def cmd_link_accept(a) -> int:
+    st = remotes.Store.load()
+    r, mode = link.accept_reply(_code_arg(a.reply, "reply"))
+    st.remotes[r.name] = r
+    if a.default or not st.default:
+        st.default = r.name
+    st.save()
+    print(f"linked {link.device()['name']} -> {r.name} ({r.host}): "
+          f"{_describe(r.link['compute'], r.link['share'])}")
+    print(f"  next: cd your-project && lumy code -r {r.name}" if mode == "compute"
+          else f"  next: lumy tunnel open {r.name} -L PORT")
+    return 0
+
+
+def cmd_link_ls(a) -> int:
+    st = remotes.Store.load()
+    rows = [r for r in st.remotes.values() if r.link]
+    for r in rows:
+        mark = "*" if r.name == st.default else " "
+        print(f"{mark} {r.name:<12} {r.host:<28} compute={'on' if r.link['compute'] else 'off':<4}"
+              f"share={'on' if r.link['share'] else 'off':<4} since {r.link.get('linked', '?')[:10]}")
+    if not rows:
+        print("no linked machines (lumy link add USER@HOST)")
+    return 0
+
+
+def _linked(name: str) -> Remote:
+    r = remotes.Store.load().get(name)
+    if not r.link:
+        raise link.LinkError(f"{name} is not linked (lumy link add {r.host or 'USER@HOST'} --name {name})")
+    return r
+
+
+def cmd_link_edit(a) -> int:
+    st = remotes.Store.load()
+    r = _linked(a.name)
+    perms = _choose(f"Permissions for this device on {a.name}:", r.link, a)
+    if perms is None:
+        print("cancelled")
+        return 1
+    if perms == {k: r.link[k] for k, _ in link.PERMS}:
+        print("unchanged")
+        return 0
+    pub = link.ensure_key(a.name, r.link.get("key_type", "ed25519"))
+    line = link.authorized_line(pub, perms["compute"], perms["share"])
+    out = link.change_keys(r, link.remote_script("add", r.link["device"], line, r.link.get("authorized_keys")),
+                           a.identity)
+    if "LUMY_OK" not in out:
+        raise link.LinkError("the remote did not confirm the key change")
+    r = replace(r, link={**r.link, **perms}).validate()
+    link.close_master(r)
+    link.verify(r)
+    st.remotes[a.name] = r
+    st.save()
+    print(f"{a.name}: {_describe(perms['compute'], perms['share'])}")
+    return 0
+
+
+def cmd_link_devices(a) -> int:
+    r = _linked(a.name)
+    out = link.change_keys(r, link.remote_script("list", r.link["device"], ak=r.link.get("authorized_keys")),
+                           a.identity)
+    rows = link.parse_list(out)
+    for d in rows:
+        me = " (this device)" if d["id"] == r.link["device"] else ""
+        print(f"{d['id']}  {d['name']:<20} compute={'on' if d['compute'] else 'off':<4}"
+              f"share={'on' if d['share'] else 'off':<4}{me}")
+    if not rows:
+        print("no linked devices")
+    return 0
+
+
+def cmd_link_revoke(a) -> int:
+    r = _linked(a.name)
+    out = link.change_keys(r, link.remote_script("remove", a.device, ak=r.link.get("authorized_keys")),
+                           a.identity)
+    if "LUMY_OK" not in out:
+        raise link.LinkError("the remote did not confirm the key change")
+    print(f"revoked device {a.device} on {a.name}")
+    _say("new connections from it are refused; one it already has open stays up until it disconnects "
+         "(idle ones close within 10 min; sshd only checks keys at login)")
+    return 0
+
+
+def cmd_link_rm(a) -> int:
+    st = remotes.Store.load()
+    r = _linked(a.name)
+    if not a.local_only:
+        out = link.change_keys(r, link.remote_script("remove", r.link["device"],
+                                                     ak=r.link.get("authorized_keys")), a.identity)
+        if "LUMY_OK" not in out:
+            raise link.LinkError("the remote did not confirm; nothing removed here (--local-only to force)")
+    link.close_master(r)
+    for p in (link.key_path(a.name), link.key_path(a.name).with_suffix(".pub"), link.pin_file(a.name)):
+        p.unlink(missing_ok=True)
+    del st.remotes[a.name]
+    if st.default == a.name:
+        st.default = None
+    st.save()
+    print(f"unlinked {a.name}" + (" (here only; its key line is still on the remote)" if a.local_only else ""))
+    return 0
+
+
+def cmd_share(a) -> int:
+    r = remotes.Store.load().get(a.remote)
+    if r.is_local:
+        raise tunnel.TunnelError("sharing needs an SSH remote")
+    if not r.may_share:
+        raise link.LinkError(f"device sharing is off for this device on {r.name} (lumy link edit {r.name})")
+    spec = f"R:{a.as_port or a.port}:127.0.0.1:{a.port}"
+    fwd = [tunnel.parse_forward(spec)]
+    if a.background:
+        info = tunnel.start_background(a.name or f"share-{a.port}", r, fwd, [spec])
+        print(f"sharing localhost:{a.port} as {r.name} 127.0.0.1:{a.as_port or a.port} (pid {info['pid']})")
+        return 0
+    _say(f"sharing localhost:{a.port} as {r.name} 127.0.0.1:{a.as_port or a.port} (Ctrl-C to stop)")
+    return tunnel.run_forever(tunnel.tunnel_argv(r, fwd))
+
+
+def register(sub) -> None:
+    lk = sub.add_parser("link", help="pair this device with a machine (per-device key + permissions)")
+    ls = lk.add_subparsers(dest="link_cmd", required=True)
+
+    def perm_flags(p, edit: bool):
+        for k, _ in link.PERMS:
+            p.add_argument(f"--{k}", dest=k, action=argparse.BooleanOptionalAction, default=None,
+                           help=f"{'set' if edit else 'default on'}: {k}")
+        p.add_argument("--yes", action="store_true", help="no checkboxes: take defaults/flags")
+        p.add_argument("--identity", help="key for the one normal login (default: your usual ssh auth)")
+
+    la = ls.add_parser("add", help="log in once, install this device's key, pin the host")
+    la.add_argument("host", help="user@host or an ~/.ssh/config alias")
+    la.add_argument("--name")
+    la.add_argument("--port", type=int)
+    la.add_argument("--jump")
+    la.add_argument("-o", "--ssh-option", action="append")
+    la.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
+    la.add_argument("--gpus", default="auto", choices=remotes.GPUS)
+    la.add_argument("--workdir", default=".lumy")
+    la.add_argument("--kex", default="pq", choices=remotes.KEX_MODES,
+                    help="pq (default): post-quantum hybrid key exchange only; prefer; classic")
+    la.add_argument("--key-type", default="ed25519", choices=("ed25519", "ed25519-sk"),
+                    help="ed25519-sk: FIDO security key (touch to use; can't be copied off it)")
+    la.add_argument("--passphrase", action="store_true", help="protect the device key with a passphrase")
+    la.add_argument("--authorized-keys", help="remote authorized_keys path (default ~/.ssh/authorized_keys)")
+    la.add_argument("--default", action="store_true")
+    perm_flags(la, edit=False)
+    la.set_defaults(fn=cmd_link_add)
+
+    rq = ls.add_parser("request", help="new device: print a pairing code for a linked device to approve")
+    rq.add_argument("name", help="what to call the machine here")
+    rq.add_argument("--key-type", default="ed25519", choices=("ed25519", "ed25519-sk"))
+    rq.add_argument("--passphrase", action="store_true")
+    rq.set_defaults(fn=cmd_link_request)
+    ap = ls.add_parser("approve", help="let a new device in (from a device already linked)")
+    ap.add_argument("code", nargs="?", help="the pairing code (default: paste it)")
+    ap.add_argument("-r", "--remote")
+    ap.add_argument("--authorized-keys")
+    perm_flags(ap, edit=False)
+    ap.set_defaults(fn=cmd_link_approve)
+    ac = ls.add_parser("accept", help="new device: finish pairing with the approver's reply")
+    ac.add_argument("reply", nargs="?", help="the reply (default: paste it)")
+    ac.add_argument("--default", action="store_true")
+    ac.set_defaults(fn=cmd_link_accept)
+
+    ls.add_parser("ls").set_defaults(fn=cmd_link_ls)
+    le = ls.add_parser("edit", help="change what this device may do there (checkboxes)")
+    le.add_argument("name")
+    perm_flags(le, edit=True)
+    le.set_defaults(fn=cmd_link_edit)
+    for nm, fn, hlp in (("devices", cmd_link_devices, "list devices linked to that account"),
+                        ("revoke", cmd_link_revoke, "unlink another device by id"),
+                        ("rm", cmd_link_rm, "unlink this device")):
+        p = ls.add_parser(nm, help=hlp)
+        p.add_argument("name")
+        if nm == "revoke":
+            p.add_argument("device")
+        if nm == "rm":
+            p.add_argument("--local-only", action="store_true", help="forget it here without contacting it")
+        p.add_argument("--identity", help="key for a normal login if this device lacks compute there")
+        p.set_defaults(fn=fn)
+
+    sh = sub.add_parser("share", help="publish a port of this device on a linked machine")
+    sh.add_argument("port", type=int)
+    sh.add_argument("--as", dest="as_port", type=int, help="port on the remote (default: the same)")
+    sh.add_argument("-r", "--remote")
+    sh.add_argument("--background", action="store_true")
+    sh.add_argument("--name")
+    sh.set_defaults(fn=cmd_share)
