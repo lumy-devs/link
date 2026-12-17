@@ -956,3 +956,36 @@ def test_approve_finds_the_machine_without_r(monkeypatch, tmp_path):
         pick(st, {"name": "phone"}, None)
     del st.remotes["gpu"]
     assert pick(st, {"name": "phone"}, None).name == "lab"
+
+
+def test_remote_folder_forms():
+    rf = transport.remote_folder
+    assert [rf(p) for p in ("thesis", "~/thesis/", "/srv/x", "~")] == ["~/thesis", "~/thesis", "/srv/x", "~"]
+    for bad in ("", "~bob/x", "a\nb"):
+        with pytest.raises(transport.TransportError):
+            rf(bad)
+    assert transport.remote_dir_expr("~/my thesis") == "\"$HOME\"/'my thesis'"
+    assert transport.remote_dir_expr("/srv/x") == "/srv/x"
+
+
+def test_fetch_spec_copies_only_environment_files(tmp_path, monkeypatch):
+    there = tmp_path / "there" / "thesis"
+    (there / ".devcontainer").mkdir(parents=True)
+    (there / ".devcontainer" / "devcontainer.json").write_text('{"image": "python:3.12"}')
+    (there / "pyproject.toml").write_text("[project]\nname='t'\n")
+    (there / "big.bin").write_bytes(b"x" * 1000)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    class T:
+        remote = remotes.Remote(name="box", host="u@box.example.org").validate()
+
+        def run(self, script, check=True, stdout_only=False):
+            return subprocess.run(["sh", "-c", script.replace('"$HOME"', str(tmp_path / "there"))],
+                                  capture_output=True, check=False)
+    root = cli._fetch_spec(T(), "~/thesis")
+    assert root.name == "thesis"
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) == \
+        [".devcontainer/devcontainer.json", "pyproject.toml"]
+    assert envspec.detect(root).kind == "devcontainer"
+    with pytest.raises(project.ProjectError, match="not a folder"):
+        cli._fetch_spec(T(), "~/nope")

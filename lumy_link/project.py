@@ -30,7 +30,7 @@ from .engine import project_name
 SPEC_MARKERS = (".devcontainer", ".devcontainer.json", "pyproject.toml", "environment.yml",
                 "environment.yaml", "requirements.txt", "Dockerfile", ".lumy")
 ALLOWED_KEYS = {"remote", "spec", "python", "apt", "ports", "env", "gpus", "cpus", "memory", "sync_exclude",
-                "folder"}
+                "folder", "remote_path"}
 
 
 class ProjectError(ValueError):
@@ -41,10 +41,12 @@ class ProjectError(ValueError):
 class Project:
     root: Path
     config: dict = field(default_factory=dict)
+    identity: str | None = None      # what the container name hashes; default: this machine + root
+    remote_only: bool = False        # lives on the remote; root holds only its environment files
 
     @property
     def name(self) -> str:
-        return project_name(self.root.name, f"{socket.gethostname()}:{self.root}")
+        return project_name(self.root.name, self.identity or f"{socket.gethostname()}:{self.root}")
 
     def rel(self, cwd: Path) -> str:
         """cwd relative to the root, '' if at or outside it."""

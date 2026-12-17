@@ -105,6 +105,24 @@ def config_problem(opts: list[str], host: str) -> str | None:
     return f"ssh rejects its config: {first[0]}" if first else None
 
 
+def remote_folder(path: str) -> str:
+    """A folder on the remote as the user wrote it: absolute, or ~/... (relative means under ~, like scp)."""
+    p = path.strip()
+    if not p or any(c in p for c in "\0\n\r") or p.startswith("~") and not (p == "~" or p.startswith("~/")):
+        raise TransportError(f"bad remote folder {path!r} (use /abs/path or ~/path)")
+    p = p if p.startswith(("/", "~")) else f"~/{p}"
+    return p.rstrip("/") or "/"
+
+
+def remote_dir_expr(p: str) -> str:
+    """Shell expression for a remote_folder() path."""
+    if p == "~":
+        return '"$HOME"'
+    if p.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(p[2:])
+    return shlex.quote(p)
+
+
 def unshared(opts: list[str]) -> list[str]:
     """The same options for a connection of its own (no ControlMaster reuse)."""
     out, skip = [], False
@@ -161,6 +179,10 @@ def _git_files(root: Path) -> list[str] | None:
 
 class Transport:
     remote: Remote
+    at: str | None = None
+
+    def dest(self, project: str) -> str:
+        return f"work/{project}"
 
     def remote_base(self) -> str:
         """Shell expression for the remote work dir (unquoted $HOME, quoted rest)."""
@@ -215,6 +237,8 @@ class LocalTransport(Transport):
 
 
 class SshTransport(Transport):
+    at: str | None = None              # remote_folder() to use as the workspace
+
     def __init__(self, remote: Remote, lookup=None):
         if not shutil.which("ssh"):
             raise TransportError("ssh not found on this machine (install OpenSSH client)")
@@ -285,16 +309,29 @@ class SshTransport(Transport):
 
     def _remote_path(self, rel: str) -> str:
         """rsync's host:path, relative paths land under the remote $HOME."""
+        if rel.startswith("/"):
+            return f"{self.remote.host}:{rel}"
+        if rel.startswith("~"):
+            return f"{self.remote.host}:{rel[2:] or '.'}"
         w = self.remote.workdir
         path = f"{w.rstrip('/')}/{rel}" if w.startswith("/") else f"{w}/{rel}"
         return f"{self.remote.host}:{path}"
 
     def workspace(self, project, root):
-        return f"{self.remote_base()}/work/{shlex.quote(project)}"
+        return self._expr(self.at or f"work/{project}")
+
+    def dest(self, project: str) -> str:
+        """Where the project goes: a chosen folder (~/x or /x), else work/<project> under the workdir."""
+        return self.at or f"work/{project}"
+
+    def _expr(self, rel: str) -> str:
+        if rel.startswith(("/", "~")):
+            return remote_dir_expr(rel)
+        return f"{self.remote_base()}/{shlex.quote(rel)}"
 
     def sync_up(self, root, dest_rel, *, excludes=(), delete=False, skip_top=()):
         """skip_top: top-level folders not to copy (and never to delete there)."""
-        self.run(f"mkdir -p {self.remote_base()}/{shlex.quote(dest_rel)}")
+        self.run(f"mkdir -p {self._expr(dest_rel)}")
         files = _git_files(root)
         if files is not None:
             files = [f for f in files if not _skipped(f, skip_top)]
@@ -324,7 +361,7 @@ class SshTransport(Transport):
         """With --files-from rsync can't delete; remove remote files git no longer lists.
         Folders you chose not to sync are left alone."""
         keep = "\n".join(files)
-        dest = f"{self.remote_base()}/{shlex.quote(dest_rel)}"
+        dest = self._expr(dest_rel)
         protect = "".join(f" ! -path {shlex.quote('./' + d + '/*')}" for d in sorted(skip_top))
         script = (f"cd {dest} && find . -type f ! -path './.lumy/*' ! -path './.git/*'{protect} | sed 's#^\\./##' "
                   f"| sort > /tmp/.lumy-have.$$ && sort > /tmp/.lumy-keep.$$ && "
@@ -345,7 +382,7 @@ class SshTransport(Transport):
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for f in files:
                 tar.add(root / f, arcname=f, recursive=False)
-        dest = f"{self.remote_base()}/{shlex.quote(dest_rel)}"
+        dest = self._expr(dest_rel)
         self.run(f"mkdir -p {dest} && tar xzf - -C {dest}", input=buf.getvalue())
 
     def sync_down(self, src_rel, local):

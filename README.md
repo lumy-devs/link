@@ -56,6 +56,12 @@ lumy code ~/src/thesis/paper              # VS Code opened at a subfolder
 lumy run -C ~/src/thesis -r inner -- pytest -x
 lumy shell                                # back into the running env
 
+# a folder that already lives on the remote (nothing synced)
+lumy up gpu:~/thesis                 # its env, a shell in that folder
+lumy code :~/thesis                       # the same on the default remote, in VS Code
+lumy run -C gpu:~/thesis --pull results.csv -- python eval.py   # results.csv lands here
+lumy up --remote-path ~/thesis            # or: sync this project into that folder there
+
 # only the network
 lumy tunnel open gpu -L 8888              # its localhost:8888 on yours
 lumy tunnel open gpu -L 15432:db:5432 --background
@@ -66,6 +72,15 @@ A PATH (`up`, `code`, `shell`) or `-C DIR` (any command, before or after its
 name) works as if you had `cd`ed there: lumy finds the project around it (git
 top level, else the nearest environment file) and starts the shell, command or
 VS Code in that folder.
+
+Written `REMOTE:PATH` (or `:PATH` for the default remote) it means a folder on
+the remote, scp-style: `~/x`, `x` (both under the remote home) or `/x`. lumy
+uses that folder as it is, syncs nothing, and builds the environment from the
+files it finds there (devcontainer, `pyproject.toml`, `environment.yml`,
+`requirements.txt`, `Dockerfile`, `.lumy/dev.yaml`). `--pull` then copies into
+the current folder here. To keep *syncing* a local project but choose where its
+copy lives, use `--remote-path ~/x` or `remote_path:` in `.lumy/dev.yaml`
+(`down --purge` never deletes such a folder).
 
 ## Linking a device
 
@@ -240,7 +255,7 @@ remote (`--gpus all`, or CDI on podman); force with `--gpus all|none`.
 | `lumy remote add NAME USER@HOST [--port --identity --jump --runtime --gpus --workdir -o K=V]` | store an unlinked remote in `~/.config/lumy/remotes.yaml` (mode 600) |
 | `lumy remote check [NAME]` | CPUs, RAM, disk, runtime, tools, GPUs |
 | `lumy remote ssh-config` | `Host lumy-NAME` blocks for `~/.ssh/config`, so VS Code Remote-SSH, JetBrains Gateway or plain `ssh` reach the same machines |
-| `lumy up [PATH] [--no-shell]` | sync, ensure, shell (or just get ready) |
+| `lumy up [PATH \| REMOTE:PATH] [--remote-path P] [--no-shell]` | sync, ensure, shell (or just get ready); REMOTE:PATH = a folder there, no sync |
 | `lumy shell [PATH]` | shell in the env, no sync |
 | `lumy run [-d] [--pull PATH] -- CMD` | sync, ensure, run; `-d` returns a job id |
 | `lumy jobs` / `lumy logs JOB [-f]` | detached runs; `logs -f` exits with the job's exit code |
@@ -253,7 +268,7 @@ remote (`--gpus all`, or CDI on podman); force with `--gpus all|none`.
 | `lumy tunnel ls` / `lumy tunnel stop NAME\|--all` | background tunnels |
 | `eval "$(lumy activate)"` / `deactivate` | wrap `python python3 pip uv pytest ipython jupyter` (or `--commands`) plus `lx CMD…` to run remotely; prompt shows `(lumy:REMOTE)` |
 
-Flags shared by `up`, `shell` and `run`: `-r REMOTE`, `-C DIR`, `--root`, `--spec`,
+Flags shared by `up`, `shell` and `run`: `-r REMOTE`, `-C DIR|REMOTE:PATH`, `--remote-path`, `--root`, `--spec`,
 `--python`, `-p PORT`, `-e K=V` (or `-e K` to pass a local value), `--gpus`,
 `--cpus`, `--memory`, `--trust`, `--delete`.
 
@@ -275,6 +290,7 @@ memory: 32g
 apt: [git, build-essential]   # extra packages for generated images
 sync_exclude: [data/raw, "*.ckpt"]
 folder: api                   # where shells and commands start (devcontainer: workspaceFolder)
+remote_path: ~/thesis         # keep the remote copy there instead of lumy's work dir
 ```
 
 ## Launch folder

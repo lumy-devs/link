@@ -23,13 +23,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import os
+import re
 import secrets
 import shlex
+import shutil
 import sys
+import tarfile
 import time
+from dataclasses import replace
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import checklist, engine, envspec, folders, link_cli, project, remotes, transport, tunnel, vscode
 
@@ -55,6 +61,9 @@ examples:
   lumy up ~/src/thesis                another project, no cd
   lumy code ~/src/thesis/paper        VS Code opened at a subfolder
   lumy run -C ~/src/thesis -r gpu -- pytest -x
+  lumy up gpu:~/thesis           a folder that lives on the remote: used as is, no sync
+  lumy code :~/thesis                 the same on the default remote
+  lumy up --remote-path ~/thesis      sync this project into that folder there
   lumy tunnel open gpu -L 15432:db:5432 --background
 """
 
@@ -204,12 +213,58 @@ def cmd_remote_ssh_config(a) -> int:
 
 # ------------------------------------------------------------ environments
 
-def _context(a, need_cmd: bool = False):
-    proj = project.load(Path(a.root) if a.root else None)
-    cfg = proj.config
+SPEC_FILES = (".devcontainer", ".devcontainer.json", "pyproject.toml", "uv.lock", ".python-version",
+              "environment.yml", "environment.yaml", "requirements.txt", "Dockerfile", ".lumy/dev.yaml")
+REMOTE_TARGET_CMDS = ("up", "code", "shell", "run", "jobs", "logs", "ports", "status", "down")
+
+
+def _fetch_spec(t, folder: str) -> Path:
+    """A local stand-in for a project that lives on the remote: only its environment files."""
+    p = t.run(f"cd {transport.remote_dir_expr(folder)} 2>/dev/null || exit 3; set --; "
+              f"for f in {' '.join(SPEC_FILES)}; do [ -e \"$f\" ] && set -- \"$@\" \"$f\"; done; "
+              '[ $# -eq 0 ] || tar czf - -- "$@"', check=False, stdout_only=True)
+    if p.returncode == 3:
+        raise project.ProjectError(f"{t.remote.name}:{folder} is not a folder there")
+    if p.returncode != 0:
+        raise project.ProjectError(f"could not read {t.remote.name}:{folder} (exit {p.returncode})")
+    h = hashlib.sha256(f"{t.remote.host}:{folder}".encode()).hexdigest()[:10]
+    base = transport.cache_dir() / "remote-projects" / f"{t.remote.name}-{h}"
+    shutil.rmtree(base, ignore_errors=True)
+    root = base / (PurePosixPath(folder).name.lstrip(".") or "home")
+    root.mkdir(parents=True)
+    if p.stdout:
+        with tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:gz") as tar:
+            tar.extractall(root, filter="data")
+    return root
+
+
+def _open(a, need_compute: bool = True):
+    """(project, remote, transport); REMOTE:PATH opens a folder on the remote, --remote-path places a local one."""
     st = remotes.Store.load()
-    remote = _need_compute(st.get(a.remote, cfg.get("remote")))
+    target = getattr(a, "remote_target", None)
+    if target:
+        remote = st.get(a.remote)
+        if remote.is_local:
+            raise project.ProjectError("REMOTE:PATH needs an SSH remote")
+        remote = _need_compute(remote) if need_compute else remote
+        t = transport.connect(remote)
+        t.at = target
+        proj = replace(project.load(_fetch_spec(t, target)), identity=f"{remote.host}:{target}",
+                       remote_only=True)
+        return proj, remote, t
+    proj = project.load(Path(a.root) if a.root else None)
+    remote = st.get(a.remote, proj.config.get("remote"))
+    remote = _need_compute(remote) if need_compute else remote
     t = transport.connect(remote)
+    at = getattr(a, "remote_path", None) or proj.config.get("remote_path")
+    if at and not remote.is_local:
+        t.at = transport.remote_folder(str(at))
+    return proj, remote, t
+
+
+def _context(a, need_cmd: bool = False):
+    proj, remote, t = _open(a)
+    cfg = proj.config
     spec = envspec.detect(proj.root, a.spec or cfg.get("spec"), python=a.python or cfg.get("python"),
                           apt=cfg.get("apt"))
     for w in (envspec.check_devcontainer(spec, a.trust) if spec.kind == "devcontainer" else []):
@@ -260,16 +315,17 @@ def pick_folders(proj, spec) -> bool:
 
 
 def _sync(proj, t, a, spec) -> None:
-    if t.remote.is_local or getattr(a, "no_sync", False):
+    if t.remote.is_local or proj.remote_only or getattr(a, "no_sync", False):
         return
     if getattr(a, "pick", False) and not pick_folders(proj, spec):
         raise SystemExit(1)
     excl = list(proj.config.get("sync_exclude") or [])
     skip = folders.effective_skip(proj.name, spec, _launch(proj, spec))
     started = time.monotonic()
-    t.sync_up(proj.root, f"work/{proj.name}", excludes=excl, delete=getattr(a, "delete", False),
+    t.sync_up(proj.root, t.dest(proj.name), excludes=excl, delete=getattr(a, "delete", False),
               skip_top=skip)
-    _say(f"synced {proj.root.name} -> {t.remote.name} ({time.monotonic() - started:.1f}s)"
+    _say(f"synced {proj.root.name} -> {t.remote.name}{':' + t.at if t.at else ''} "
+         f"({time.monotonic() - started:.1f}s)"
          + (f", not syncing {', '.join(sorted(skip))} (lumy folders)" if skip else ""))
 
 
@@ -524,14 +580,16 @@ def cmd_ports(a) -> int:
 
 
 def _pull(proj, t, path: str) -> None:
+    """Into the project; for a project that lives on the remote, into the current folder."""
     rel = Path(path)
-    if rel.is_absolute():
+    if rel.is_absolute() and not proj.remote_only:
         rel = rel.resolve().relative_to(proj.root)
-    if ".." in rel.parts:
+    if rel.is_absolute() or ".." in rel.parts:
         raise project.ProjectError(f"{path}: must be inside the project")
     if t.remote.is_local:
         return
-    t.sync_down(f"work/{proj.name}/{rel.as_posix()}", proj.root / rel.parent)
+    t.sync_down(f"{t.dest(proj.name)}/{rel.as_posix()}",
+                (Path.cwd() if proj.remote_only else proj.root) / rel.parent)
     _say(f"pulled {rel}")
 
 
@@ -564,8 +622,7 @@ def cmd_folders(a) -> int:
 
 
 def cmd_pull(a) -> int:
-    proj = project.load(Path(a.root) if a.root else None)
-    t = transport.connect(remotes.Store.load().get(a.remote, proj.config.get("remote")))
+    proj, _, t = _open(a, need_compute=False)
     for path in a.paths:
         _pull(proj, t, path)
     return 0
@@ -580,10 +637,7 @@ def _need_compute(remote: remotes.Remote) -> remotes.Remote:
 
 
 def _simple(a):
-    proj = project.load(Path(a.root) if a.root else None)
-    remote = _need_compute(remotes.Store.load().get(a.remote, proj.config.get("remote")))
-    t = transport.connect(remote)
-    return proj, remote, t
+    return _open(a)
 
 
 def cmd_jobs(a) -> int:
@@ -708,12 +762,19 @@ def _code_flags(p: argparse.ArgumentParser) -> None:
 
 
 def _dir_flag(p: argparse.ArgumentParser) -> None:
-    p.add_argument("-C", dest="cdir", metavar="DIR", help="work as if started in DIR (like git -C)")
+    p.add_argument("-C", dest="cdir", metavar="DIR",
+                   help="work as if started in DIR (like git -C); REMOTE:PATH = that folder on the remote")
+
+
+def _remote_path_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--remote-path", metavar="PATH",
+                   help="keep the remote copy in this folder there (~/x or /x) instead of lumy's work dir")
 
 
 def _env_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-r", "--remote")
     _dir_flag(p)
+    _remote_path_flag(p)
     p.add_argument("--root", help="project root (default: git top level / nearest spec)")
     p.add_argument("--spec", choices=envspec.KINDS, help="environment kind (default: detect)")
     p.add_argument("--python", help="Python version for generated images (default: from the project)")
@@ -731,6 +792,7 @@ def _env_flags(p: argparse.ArgumentParser) -> None:
 def _where(p: argparse.ArgumentParser) -> None:
     p.add_argument("-r", "--remote")
     _dir_flag(p)
+    _remote_path_flag(p)
     p.add_argument("--root")
 
 
@@ -769,7 +831,8 @@ def register(sub) -> None:
     rc.set_defaults(fn=cmd_remote_check)
     r.add_parser("ssh-config").set_defaults(fn=cmd_remote_ssh_config)
 
-    path_help = "project folder, or a folder inside one to start in (default: here)"
+    path_help = ("project folder, or a folder inside one to start in (default: here); "
+                 "REMOTE:PATH or :PATH (default remote) = a folder on the remote, used as it is, no sync")
     up = sub.add_parser("up", help="sync, build/start the env, open a shell")
     up.add_argument("where", nargs="?", metavar="PATH", help=path_help)
     _env_flags(up)
@@ -886,6 +949,16 @@ def main(argv=None) -> int:
     try:
         d = getattr(args, "where", None) or getattr(args, "cdir", None) or args.gdir
         args.explicit_dir = bool(d)
+        m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_-]*)?:(.*)", d or "")
+        if m and not Path(d).expanduser().exists():
+            if args.fn.__name__.removeprefix("cmd_") not in REMOTE_TARGET_CMDS:
+                raise project.ProjectError(f"REMOTE:PATH works with {', '.join(REMOTE_TARGET_CMDS)}")
+            name = m.group(1)
+            if name and getattr(args, "remote", None) not in (None, name):
+                raise project.ProjectError(f"{d}: and -r {args.remote}: pick one machine")
+            args.remote = getattr(args, "remote", None) or name
+            args.remote_target = transport.remote_folder(m.group(2) or "~")
+            d = None
         if d:
             p = Path(d).expanduser()
             if not p.is_dir():

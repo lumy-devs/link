@@ -518,3 +518,34 @@ def test_project_by_path_instead_of_cd(plain_box):
     lumy(d, "up", str(proj / "sub"), "--no-shell")
     assert [p.parent.name for p in (d / "w" / "work").glob("*/sub/f.txt")] == ["sub"]
     assert "not a folder" in lumy(d, "up", str(proj / "nope"), check=False).stderr
+
+
+def test_folder_on_the_remote_and_remote_path(plain_box):
+    """box:/path opens a folder that lives there (no sync); --remote-path places a local project's copy."""
+    d, port = plain_box
+    lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "box", "--port", str(port), "--yes",
+         "--identity", str(d / "clientkey"), "-o", f"UserKnownHostsFile={d}/known_hosts",
+         "--authorized-keys", str(d / "authorized_keys"), "--runtime", "host", "--workdir", str(d / "w"))
+    there = d / "on-remote" / "thesis"
+    (there / ".lumy").mkdir(parents=True)
+    (there / "data.txt").write_text("remote data\n")
+    (there / ".lumy" / "dev.yaml").write_text("env: {FROM_REMOTE_CONFIG: 'yes'}\n")
+    here = d / "here"
+    here.mkdir()
+    assert lumy(here, "run", "-C", f"box:{there}", "--", "cat", "data.txt").stdout == "remote data\n"
+    assert lumy(here, "-C", f":{there}", "run", "--", "sh", "-c", "echo $FROM_REMOTE_CONFIG").stdout == "yes\n"
+    lumy(here, "run", "-C", f"box:{there}", "--pull", "out.txt", "--", "sh", "-c", "echo made > out.txt")
+    assert (here / "out.txt").read_text() == "made\n" and not (d / "w" / "work").exists()
+    assert "not a folder there" in lumy(here, "run", "-C", f"box:{d}/nope", "--", "true", check=False).stderr
+    assert "works with" in lumy(here, "pull", "-C", f"box:{there}", "x", check=False).stderr
+
+    proj = d / "proj"
+    proj.mkdir()
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    (proj / "f.txt").write_text("placed\n")
+    assert lumy(proj, "run", "--remote-path", str(d / "placed"), "--", "pwd").stdout.strip() == str(d / "placed")
+    assert (d / "placed" / "f.txt").read_text() == "placed\n"
+    (proj / ".lumy").mkdir()
+    (proj / ".lumy" / "dev.yaml").write_text(f"remote_path: {d}/placed2\n")
+    assert lumy(proj, "run", "--", "cat", "f.txt").stdout == "placed\n" and (d / "placed2" / "f.txt").is_file()
+    assert not (d / "w" / "work").exists()
