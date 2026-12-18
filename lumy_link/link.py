@@ -54,8 +54,8 @@ from pathlib import Path
 
 import yaml
 
-from .remotes import _HOST, _NAME, Remote, RemoteError, store_path
-from .transport import SshTransport, TransportError, unshared
+from .remotes import _HOST, _HOSTPORT, _NAME, Remote, RemoteError, store_path
+from .transport import SshTransport, TransportError, config_problem, unshared
 
 PERMS = (
     ("compute", "Compute: run code, shells and containers there (lumy up / run)"),
@@ -98,8 +98,9 @@ def device() -> dict:
     return d
 
 
-def key_options(compute: bool, share: bool) -> str:
+def key_options(compute: bool, share: bool, jump_to=()) -> str:
     o = ['restrict', 'port-forwarding', 'permitopen="127.0.0.1:*"', 'permitopen="localhost:*"']
+    o += [f'permitopen="{hp}"' for hp in sorted(set(jump_to))]
     o += ['pty'] if compute else [f'command="{REFUSAL}"']
     o += (['permitlisten="127.0.0.1:*"', 'permitlisten="localhost:*"'] if share
           else ['permitlisten="lumy-sharing-off:1"'])
@@ -129,28 +130,52 @@ def ensure_key(remote_name: str, key_type: str = "ed25519", passphrase: bool = F
     return f"{typ} {b64}"
 
 
-def authorized_line(pub: str, compute: bool, share: bool, dev: dict | None = None) -> str:
+def authorized_line(pub: str, compute: bool, share: bool, dev: dict | None = None, jump_to=()) -> str:
     dev = dev or device()
     if not (_ID.match(dev["id"]) and _DEVNAME.match(dev["name"])):
         raise LinkError("bad device id or name")
-    return f"{key_options(compute, share)} {pub} lumy-device:{dev['id']}:{dev['name']}"
+    if not all(_HOSTPORT.match(hp) for hp in jump_to):
+        raise LinkError("bad jump target")
+    return f"{key_options(compute, share, jump_to)} {pub} lumy-device:{dev['id']}:{dev['name']}"
 
 
-def remote_script(mode: str, device_id: str, line: str | None = None, ak: str | None = None) -> str:
-    """add / remove this device's line, or list all lumy device lines."""
+def _key_b64(line: str) -> str:
+    m = re.search(r"(?:^|\s)(?:sk-)?(?:ssh-ed25519|ecdsa-sha2-\S+|ssh-rsa)(?:@openssh\.com)? ([A-Za-z0-9+/]+={0,3})(?:\s|$)",
+                  line)
+    if not m:
+        raise LinkError("bad key line")
+    return m.group(1)
+
+
+def remote_script(mode: str, device_id: str, line: str | None = None, ak: str | None = None,
+                  key: str | None = None) -> str:
+    """add / remove a line of this device, or list all lumy device lines.
+
+    Lines are replaced per key, not per device: one home directory (and so one
+    authorized_keys) is often shared by several machines, each linked with its
+    own key. remove without a key drops every line of the device (revoke)."""
     if not _ID.match(device_id):
         raise LinkError(f"bad device id {device_id!r}")
+    if mode == "add":
+        if not line or "\n" in line:
+            raise LinkError("bad key line")
+        key = _key_b64(line)
+    if key is not None and not re.fullmatch(r"[A-Za-z0-9+/]+={0,3}", key):
+        raise LinkError("bad key")
     akx = shlex.quote(ak) if ak else '"$HOME"/.ssh/authorized_keys'
     s = ["set -e", "umask 077", f"AK={akx}", 'D=$(dirname "$AK"); [ -d "$D" ] || mkdir -p "$D"',
          '[ -f "$AK" ] || : > "$AK"']
     if mode == "list":
         s.append("grep -F 'lumy-device:' \"$AK\" | sed 's/^/LUMY_KEY /' || true")
     elif mode in ("add", "remove"):
-        s += ['tmp="$AK.lumy.$$"',
-              f"grep -v -F {shlex.quote('lumy-device:' + device_id + ':')} \"$AK\" > \"$tmp\" || true"]
+        tag = shlex.quote("lumy-device:" + device_id + ":")
+        if key is None:
+            drop = f"grep -v -F {tag} \"$AK\" > \"$tmp\" || true"
+        else:
+            drop = (f"awk -v t={tag} -v k={shlex.quote(' ' + key + ' ')} "
+                    "'index($0, t) && index($0 \" \", k) {next} {print}' \"$AK\" > \"$tmp\"")
+        s += ['tmp="$AK.lumy.$$"', drop]
         if mode == "add":
-            if not line or "\n" in line:
-                raise LinkError("bad key line")
             s.append(f'printf "%s\\n" {shlex.quote(line)} >> "$tmp"')
         # Rewrite in place: keeps the file's owner, mode and SELinux label.
         s += ['cat "$tmp" > "$AK"', 'rm -f "$tmp"', "echo LUMY_OK"]
@@ -168,7 +193,10 @@ def parse_list(out: str) -> list[dict]:
         if not m:
             continue
         opts = m.group("opts")
+        jump_to = [hp for hp in re.findall(r'permitopen="([^"]+)"', opts)
+                   if hp not in ("127.0.0.1:*", "localhost:*")]
         rows.append({"id": m.group("id"), "name": m.group("name"), "type": m.group("type"),
+                     "jump_to": jump_to,
                      "compute": "command=" not in opts and "pty" in opts,
                      "share": 'permitlisten="127.0.0.1:*"' in opts,
                      "restricted": opts.startswith("restrict"),
@@ -266,11 +294,33 @@ def bootstrap_remote(r: Remote, identity: str | None = None) -> Remote:
     return replace(r, identity=identity, ssh_options=pinned_options(r.name, r.ssh_options, "ask"))
 
 
+def auth_methods(r: Remote, identity: str | None = None) -> list[str] | None:
+    """What the server offers before any login attempt, e.g. ['publickey', 'password']."""
+    t = OwnConnection(bootstrap_remote(r, identity))
+    argv = ["ssh", *t.ssh_opts(), "-o", "BatchMode=yes", "-o", "PreferredAuthentications=none",
+            "-T", "--", r.host, "true"]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20,
+                           check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"Permission denied \(([^)]*)\)", p.stderr)
+    return m.group(1).split(",") if m else None
+
+
 def run_bootstrap(r: Remote, script: str, identity: str | None = None) -> str:
     t = OwnConnection(bootstrap_remote(r, identity))
     p = t.run(script, check=False, stdout_only=True)
     if p.returncode != 0:
-        raise TransportError(f"could not log in to {r.host} to change its keys (exit {p.returncode})")
+        msg = f"could not log in to {r.host} to change its keys (exit {p.returncode})"
+        cfg = config_problem(t.ssh_opts(), r.host)
+        if cfg:
+            raise TransportError(f"{msg}: {cfg}")
+        methods = auth_methods(r, identity)
+        if methods is not None and not {"password", "keyboard-interactive"} & set(methods):
+            msg += (f". It doesn't accept passwords, only: {', '.join(methods)} "
+                    f"(a key it already trusts works: --identity ~/.ssh/KEY)")
+        raise TransportError(msg)
     return p.stdout.decode(errors="replace")
 
 
@@ -299,9 +349,44 @@ def change_keys(r: Remote, script: str, identity: str | None) -> str:
     return run_bootstrap(r, script, identity)
 
 
-def link_record(device_id: str, compute: bool, share: bool, key_type: str, ak: str | None) -> dict:
-    return {"device": device_id, "compute": compute, "share": share, "key_type": key_type,
-            "authorized_keys": ak, "linked": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+def link_record(device_id: str, compute: bool, share: bool, key_type: str, ak: str | None,
+                jump_to=None) -> dict:
+    rec = {"device": device_id, "compute": compute, "share": share, "key_type": key_type,
+           "authorized_keys": ak, "linked": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if jump_to:
+        rec["jump_to"] = sorted(set(jump_to))
+    return rec
+
+
+def target_of(r: Remote) -> str:
+    """host:port the hop in front of r must let this device open (ssh -W %h:%p)."""
+    cfg = _ssh_g(r)
+    host, port = cfg.get("hostname") or r.host.rpartition("@")[2], cfg.get("port", "22")
+    hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if not _HOSTPORT.match(hp):
+        raise LinkError(f"can't work out where {r.name} is ({hp!r})")
+    return hp
+
+
+def allow_jump(via: Remote, hp: str, identity: str | None = None, add: bool = True) -> Remote:
+    """Add/remove permitopen="hp" on this device's line on `via`; returns the updated record."""
+    if not via.link:
+        return via                       # your own ssh setup decides what that hop allows
+    have = set(via.link.get("jump_to") or [])
+    want = have | {hp} if add else have - {hp}
+    if want == have:
+        return via
+    pub = ensure_key(via.name, via.link.get("key_type", "ed25519"))
+    line = authorized_line(pub, via.link["compute"], via.link["share"], jump_to=sorted(want))
+    out = change_keys(via, remote_script("add", via.link["device"], line, via.link.get("authorized_keys")),
+                      identity)
+    if "LUMY_OK" not in out:
+        raise LinkError(f"{via.name} did not confirm the key change")
+    close_master(via)
+    link = {**via.link, "jump_to": sorted(want)}
+    if not want:
+        link.pop("jump_to")
+    return replace(via, link=link).validate()
 
 
 # ------------------------------------------------------------------ pairing
@@ -354,7 +439,8 @@ def make_request(name: str, key_type: str = "ed25519", passphrase: bool = False)
     f = d / f"{name}.yaml"
     f.write_text(yaml.safe_dump({"nonce": nonce, "key_type": key_type, "created": int(time.time())}))
     os.chmod(f, 0o600)
-    code = _encode(REQUEST_PREFIX, {"id": dev["id"], "name": dev["name"], "pub": pub, "nonce": nonce})
+    code = _encode(REQUEST_PREFIX, {"id": dev["id"], "name": dev["name"], "pub": pub, "nonce": nonce,
+                                    "for": name})
     return code, fingerprint(pub)
 
 
@@ -362,14 +448,22 @@ def parse_request(code: str) -> dict:
     r = _decode(REQUEST_PREFIX, code)
     ok = (isinstance(r.get("id"), str) and _ID.match(r["id"]) and isinstance(r.get("name"), str)
           and _DEVNAME.match(r["name"]) and isinstance(r.get("pub"), str) and _DEVICE_PUB.match(r["pub"])
-          and isinstance(r.get("nonce"), str) and _NONCE.match(r["nonce"]))
+          and isinstance(r.get("nonce"), str) and _NONCE.match(r["nonce"])
+          and (r.get("for") is None or isinstance(r["for"], str) and _NAME.match(r["for"])))
     if not ok:
         raise LinkError("the pairing code is not valid")
     r["fingerprint"] = fingerprint(r["pub"])
     return r
 
 
-def make_reply(r: Remote, req: dict, compute: bool, share: bool, ak: str | None) -> str:
+def _address(r: Remote) -> tuple[str, int | None]:
+    cfg = _ssh_g(r)
+    port = int(cfg.get("port", "22"))
+    return f"{cfg.get('user', '')}@{cfg.get('hostname', '')}", None if port == 22 else port
+
+
+def make_reply(r: Remote, req: dict, compute: bool, share: bool, ak: str | None,
+               via: Remote | None = None) -> str:
     """Approving device: what the new one needs to reach the same account."""
     cfg = _ssh_g(r)
     user, host = cfg.get("user", ""), cfg.get("hostname", "")
@@ -381,7 +475,8 @@ def make_reply(r: Remote, req: dict, compute: bool, share: bool, ak: str | None)
     return _encode(REPLY_PREFIX, {
         "nonce": req["nonce"], "id": req["id"], "host": f"{user}@{host}", "port": None if port == 22 else port,
         "jump": r.jump, "kex": r.kex, "runtime": r.runtime, "gpus": r.gpus, "workdir": r.workdir, "ak": ak,
-        "compute": compute, "share": share, "hostkeys": keys})
+        "compute": compute, "share": share, "hostkeys": keys,
+        "via": None if via is None else {"address": _address(via), "target": target_of(r)}})
 
 
 def accept_reply(code: str) -> tuple[Remote, str]:
@@ -413,10 +508,29 @@ def accept_reply(code: str) -> tuple[Remote, str]:
         raise LinkError("the reply has a bad authorized_keys path")
     if not all(isinstance(rep.get(k), bool) for k in ("compute", "share")):
         raise LinkError("the reply is not valid")
+    via_name, hop = None, rep.get("via")
+    if hop is not None:
+        try:
+            (vhost, vport), target = hop["address"], hop["target"]
+        except (KeyError, TypeError, ValueError):
+            raise LinkError("the reply is not valid") from None
+        if not (isinstance(target, str) and _HOSTPORT.match(target)):
+            raise LinkError("the reply has a bad jump target")
+        from .remotes import Store
+        st = Store.load()
+        via_name = next((o.name for o in st.remotes.values()
+                         if o.link and (o.host, o.port) == (vhost, vport)), None)
+        if via_name is None:
+            raise LinkError(f"this machine is reached through {vhost}, which isn't linked here: "
+                            "pair with that one first")
+        v = st.remotes[via_name]
+        st.remotes[via_name] = replace(v, link={**v.link, "jump_to": sorted(
+            set(v.link.get("jump_to") or []) | {target})}).validate()
+        st.save()
     try:
         r = Remote(name=name, host=host, port=rep.get("port"), jump=rep.get("jump"),
                    runtime=rep.get("runtime", "auto"), gpus=rep.get("gpus", "auto"),
-                   workdir=rep.get("workdir", ".lumy"), kex=rep.get("kex", "pq"),
+                   workdir=rep.get("workdir", ".lumy"), kex=rep.get("kex", "pq"), via=via_name,
                    identity=str(key_path(name)), ssh_options=pinned_options(name, [], "yes"),
                    link=link_record(dev["id"], rep["compute"], rep["share"],
                                     str(pend.get("key_type", "ed25519")), ak)).validate()

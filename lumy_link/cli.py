@@ -4,14 +4,15 @@
     lumy remote ls | rm NAME | default NAME | check [NAME] | ssh-config
     lumy link add USER@HOST | ls | edit NAME | devices NAME | revoke NAME ID | rm NAME   (see link_cli.py)
     lumy share PORT [--as P] [-r REMOTE] [--background]
-    lumy up      [-r REMOTE] [--spec KIND] [-p PORT] [-e K=V] [--gpus --cpus --memory] [--trust] [--no-shell]
-    lumy shell   [-r REMOTE]                       open a shell in the env (no sync)
+    lumy up      [PATH] [-r REMOTE] [--spec KIND] [-p PORT] [-e K=V] [--gpus --cpus --memory] [--trust] [--no-shell]
+    lumy shell   [PATH] [-r REMOTE]                open a shell in the env (no sync)
     lumy run     [-r REMOTE] [-d] [--pull PATH] -- CMD ...
     lumy jobs    [-r REMOTE] | logs JOB [-f]
     lumy pull    PATH ...                          copy files back from the remote workspace
     lumy ports   [-r REMOTE]                       container port -> remote loopback port
     lumy folders [--show | --all | --skip F | --sync F]  which top-level folders sync (checkboxes)
-    lumy code    [--stop] [-r REMOTE]              VS Code in the browser, in the env, over the link
+    lumy code    [PATH] [--stop] [-r REMOTE]       VS Code in the browser, in the env, over the link
+    lumy -C DIR COMMAND ...                        any command as if started in DIR
     lumy status  [-r REMOTE] [--all]
     lumy down    [-r REMOTE] [--rm | --purge]
     lumy tunnel open [REMOTE] [-L SPEC ...] [-R SPEC] [-D PORT] [--project] [--bind ADDR]
@@ -22,19 +23,67 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
+import io
 import os
+import re
 import secrets
 import shlex
+import shutil
 import sys
+import tarfile
+import threading
 import time
+from dataclasses import replace
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import checklist, engine, envspec, folders, link_cli, project, remotes, transport, tunnel, vscode
 
 ERRORS = (remotes.RemoteError, transport.TransportError, envspec.SpecError, engine.EngineError,
           project.ProjectError, tunnel.TunnelError, vscode.VscodeError)
 DEFAULT_ACTIVATE = ("python", "python3", "pip", "uv", "pytest", "ipython", "jupyter")
+
+OVERVIEW = """\
+which command for what:
+  link     pair this device with a machine, once: its own key there, pinned host key,
+           what it may do (compute, sharing)              lumy link add me@gpu.example.org
+  remote   the machines lumy knows: list, default, check; `remote add` for one
+           reached with your own ssh setup (no per-device limits)
+  up       sync the project, build or reuse its env, open a shell in it
+  run      the same, but one command (-d: as a job)       lumy run -- python train.py
+  code     the same, with VS Code in the browser          lumy code
+  shell    a shell in the env as it is: no sync, no build
+  tunnel   only port forwards, no project                 lumy tunnel open gpu -L 8888
+  share    one port of this device on the machine         lumy share 3000
+
+examples:
+  lumy link add me@inner.example.org --via me@login.example.org   only reachable via a login node
+  lumy up ~/src/thesis                another project, no cd
+  lumy code ~/src/thesis/paper        VS Code opened at a subfolder
+  lumy run -C ~/src/thesis -r gpu -- pytest -x
+  lumy up gpu:~/thesis           a folder that lives on the remote: used as is, no sync
+  lumy code :~/thesis                 the same on the default remote
+  lumy up --remote-path ~/thesis      sync this project into that folder there
+  lumy tunnel open gpu -L 15432:db:5432 --background
+"""
+
+
+@contextlib.contextmanager
+def _progress(msg: str, every: float = 30.0):
+    """Say what's happening, and keep saying so while it takes long."""
+    _say(msg + " ...")
+    t0, done = time.monotonic(), threading.Event()
+
+    def beat():
+        while not done.wait(every):
+            _say(f"still {msg[:1].lower() + msg[1:]} ({int(time.monotonic() - t0)}s)")
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        yield
+    finally:
+        done.set()
 
 
 def _say(msg: str) -> None:
@@ -47,9 +96,11 @@ def cmd_remote_add(a) -> int:
     st = remotes.Store.load()
     if a.name == "local":
         raise remotes.RemoteError("'local' is built in")
-    r = remotes.Remote(name=a.name, host=a.host, port=a.port, identity=a.identity, jump=a.jump,
+    r = remotes.Remote(name=a.name, host=a.host, port=a.port, identity=a.identity, jump=a.jump, via=a.via,
                        runtime=a.runtime, gpus=a.gpus, workdir=a.workdir, ssh_options=a.ssh_option or [],
                        kex=a.kex)
+    if a.workdir == "local":
+        r.workdir = local_disk(transport.connect(r.validate()))
     st.remotes[a.name] = r.validate()
     if a.default or not st.default:
         st.default = a.name
@@ -64,7 +115,7 @@ def cmd_remote_ls(a) -> int:
     for r in [*st.remotes.values(), remotes.LOCAL]:
         mark = "*" if r.name == st.default else " "
         where = r.host or "(this machine)"
-        extra = f" via {r.jump}" if r.jump else ""
+        extra = f" via {r.via or r.jump}" if (r.via or r.jump) else ""
         linked = (f"  linked: compute {'on' if r.link['compute'] else 'off'}, "
                   f"sharing {'on' if r.link['share'] else 'off'}") if r.link else ""
         kex = f" kex={r.kex}" if not r.is_local else ""
@@ -99,7 +150,9 @@ def _probe(t: transport.Transport, fresh: bool = False) -> dict[str, str]:
     f = transport.cache_dir() / f"probe-{t.remote.name}.json"
     if not fresh and f.is_file() and time.time() - f.stat().st_mtime < 600:
         return json.loads(f.read_text())
-    p = t.run(engine.PROBE, capture=True)
+    hop = f" through {t.remote.via}" if t.remote.via else (f" through {t.remote.jump}" if t.remote.jump else "")
+    with _progress(f"connecting to {t.remote.name}{hop}"):
+        p = t.run(engine.PROBE, capture=True)
     data = engine.parse_probe(p.stdout.decode(errors="replace"))
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(data))
@@ -154,6 +207,35 @@ def cmd_remote_kex(a) -> int:
     return 0
 
 
+def local_disk(t) -> str:
+    """This user's private folder on the remote's local disk (same as for podman images)."""
+    uid = _probe(t).get("uid", "")
+    if not uid.isdigit():
+        raise remotes.RemoteError(f"could not read your user id on {t.remote.name}")
+    return f"/var/tmp/lumy-{uid}"
+
+
+def cmd_remote_workdir(a) -> int:
+    st = remotes.Store.load()
+    r = st.get(a.name)
+    if r.is_local:
+        raise remotes.RemoteError("'local' runs projects in place")
+    if a.path is None:
+        print(f"{r.name}: workdir={r.workdir}")
+        return 0
+    path = a.path.removeprefix("~/")
+    if path == "local":
+        path = local_disk(transport.connect(r))
+    r.workdir = path
+    st.remotes[r.name] = r.validate()
+    st.save()
+    print(f"{r.name}: lumy's copies now go to {path}/work on {r.name}")
+    if path.startswith(("/tmp/", "/var/tmp/")):
+        _say("that's local to that one machine, and may be cleared (e.g. on reboot): lumy syncs again, "
+             "but `lumy pull` results you want to keep")
+    return 0
+
+
 def cmd_remote_ssh_config(a) -> int:
     """Host blocks for ~/.ssh/config, so VS Code / JetBrains / plain ssh reach the same remotes."""
     st = remotes.Store.load()
@@ -169,6 +251,8 @@ def cmd_remote_ssh_config(a) -> int:
             print(f"    IdentityFile {r.identity}\n    IdentitiesOnly yes")
         if r.jump:
             print(f"    ProxyJump {r.jump}")
+        if r.via:
+            print(f"    ProxyJump lumy-{r.via}")
         if r.kex != "classic" and transport.local_pq_kex():
             print(f"    KexAlgorithms {'^' if r.kex == 'prefer' else ''}{','.join(transport.local_pq_kex())}")
         for o in r.ssh_options:
@@ -180,12 +264,61 @@ def cmd_remote_ssh_config(a) -> int:
 
 # ------------------------------------------------------------ environments
 
-def _context(a, need_cmd: bool = False):
-    proj = project.load(Path(a.root) if a.root else None)
-    cfg = proj.config
+SPEC_FILES = (".devcontainer", ".devcontainer.json", "pyproject.toml", "uv.lock", ".python-version",
+              "environment.yml", "environment.yaml", "requirements.txt", "Dockerfile", ".lumy/dev.yaml")
+REMOTE_TARGET_CMDS = ("up", "code", "shell", "run", "jobs", "logs", "ports", "status", "down")
+
+
+def _fetch_spec(t, folder: str) -> Path:
+    """A local stand-in for a project that lives on the remote: only its environment files."""
+    p = t.run(f"cd {transport.remote_dir_expr(folder)} 2>/dev/null || exit 3; set --; "
+              f"for f in {' '.join(SPEC_FILES)}; do [ -e \"$f\" ] && set -- \"$@\" \"$f\"; done; "
+              '[ $# -eq 0 ] || tar czf - -- "$@"', check=False, stdout_only=True)
+    if p.returncode == 3:
+        raise project.ProjectError(f"{t.remote.name}:{folder} is not a folder there")
+    if p.returncode != 0:
+        raise project.ProjectError(f"could not read {t.remote.name}:{folder} (exit {p.returncode})")
+    h = hashlib.sha256(f"{t.remote.host}:{folder}".encode()).hexdigest()[:10]
+    base = transport.cache_dir() / "remote-projects" / f"{t.remote.name}-{h}"
+    shutil.rmtree(base, ignore_errors=True)
+    root = base / (PurePosixPath(folder).name.lstrip(".") or "home")
+    root.mkdir(parents=True)
+    if p.stdout:
+        with tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:gz") as tar:
+            tar.extractall(root, filter="data")
+    return root
+
+
+def _open(a, need_compute: bool = True):
+    """(project, remote, transport); REMOTE:PATH opens a folder on the remote, --remote-path places a local one."""
     st = remotes.Store.load()
-    remote = _need_compute(st.get(a.remote, cfg.get("remote")))
+    target = getattr(a, "remote_target", None)
+    if target:
+        remote = st.get(a.remote)
+        if remote.is_local:
+            raise project.ProjectError("REMOTE:PATH needs an SSH remote")
+        remote = _need_compute(remote) if need_compute else remote
+        t = transport.connect(remote)
+        t.at = target
+        with _progress(f"reading {remote.name}:{target}"):
+            root = _fetch_spec(t, target)
+        proj = replace(project.load(root), identity=f"{remote.host}:{target}",
+                       remote_only=True)
+        return proj, remote, t
+    proj = project.load(Path(a.root) if a.root else None)
+    remote = st.get(a.remote, proj.config.get("remote"))
+    remote = _need_compute(remote) if need_compute else remote
     t = transport.connect(remote)
+    at = getattr(a, "remote_path", None) or proj.config.get("remote_path")
+    if at and not remote.is_local:
+        at = f"{local_disk(t)}/work/{proj.name}" if str(at) == "local" else str(at)
+        t.at = transport.remote_folder(at)
+    return proj, remote, t
+
+
+def _context(a, need_cmd: bool = False):
+    proj, remote, t = _open(a)
+    cfg = proj.config
     spec = envspec.detect(proj.root, a.spec or cfg.get("spec"), python=a.python or cfg.get("python"),
                           apt=cfg.get("apt"))
     for w in (envspec.check_devcontainer(spec, a.trust) if spec.kind == "devcontainer" else []):
@@ -236,16 +369,18 @@ def pick_folders(proj, spec) -> bool:
 
 
 def _sync(proj, t, a, spec) -> None:
-    if t.remote.is_local or getattr(a, "no_sync", False):
+    if t.remote.is_local or proj.remote_only or getattr(a, "no_sync", False):
         return
     if getattr(a, "pick", False) and not pick_folders(proj, spec):
         raise SystemExit(1)
     excl = list(proj.config.get("sync_exclude") or [])
     skip = folders.effective_skip(proj.name, spec, _launch(proj, spec))
     started = time.monotonic()
-    t.sync_up(proj.root, f"work/{proj.name}", excludes=excl, delete=getattr(a, "delete", False),
-              skip_top=skip)
-    _say(f"synced {proj.root.name} -> {t.remote.name} ({time.monotonic() - started:.1f}s)"
+    with _progress(f"syncing {proj.root.name} to {t.remote.name}"):
+        t.sync_up(proj.root, t.dest(proj.name), excludes=excl, delete=getattr(a, "delete", False),
+                  skip_top=skip)
+    _say(f"synced {proj.root.name} -> {t.remote.name}{':' + t.at if t.at else ''} "
+         f"({time.monotonic() - started:.1f}s)"
          + (f", not syncing {', '.join(sorted(skip))} (lumy folders)" if skip else ""))
 
 
@@ -293,9 +428,11 @@ def _execute(t, req, *, forward: bool = True) -> int:
         fw = _forwards(t, ports) if forward else ()
         if fw:
             _say("forwarding " + ", ".join("localhost:" + f.split(":")[1] for f in fw))
+        _say(f"preparing the environment on {t.remote.name} ...")
         return t.run(engine.ensure_and_exec(req), tty=req.tty, check=False, forwards=fw,
                      stdin=not req.detach_id).returncode
-    p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
+    with _progress(f"preparing the environment on {t.remote.name}"):
+        p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
     if p.returncode != 0:
         return p.returncode
     ports = engine.parse_ports(p.stdout.decode(errors="replace"))
@@ -371,9 +508,12 @@ def start_code(a, proj, t, spec, opts, rt, probe) -> int:
         raise vscode.VscodeError("this remote hands devcontainers to the devcontainer CLI, "
                                  "which lumy code can't publish a port through yet")
     vscode.ensure_license(getattr(a, "accept_license", False))
-    t.run(vscode.install_script(t.workspace(proj.name, proj.root)))
+    with _progress(f"checking VS Code on {t.remote.name}"):
+        t.run(vscode.install_script(t.workspace(proj.name, proj.root)))
     token = vscode.token_for(proj.name)
     launch = _launch(proj, spec)
+    if getattr(a, "explicit_dir", False):
+        launch = engine.start_dir(launch, proj.rel(Path.cwd()))
     if rt == "host":
         bind, port = "127.0.0.1", 0
     else:
@@ -381,15 +521,18 @@ def start_code(a, proj, t, spec, opts, rt, probe) -> int:
         _code_port(opts, rt)
     req = _request(proj, t, spec, opts, rt, probe, command=["sh", "-c", vscode.serve_script(bind, port, launch)])
     if engine.two_phase(req):
-        p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
+        with _progress(f"preparing the environment on {t.remote.name}"):
+            p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
         if p.returncode != 0:
             return p.returncode
         published = engine.parse_ports(p.stdout.decode(errors="replace")).get(port)
         if not published:
             raise vscode.VscodeError(f"the container does not publish port {port}")
-        p = t.run(engine.exec_script(req), check=False, stdout_only=True, input=token.encode())
+        with _progress("starting VS Code"):
+            p = t.run(engine.exec_script(req), check=False, stdout_only=True, input=token.encode())
     else:
-        p = t.run(engine.ensure_and_exec(req), check=False, stdout_only=True, input=token.encode())
+        with _progress("starting VS Code"):
+            p = t.run(engine.ensure_and_exec(req), check=False, stdout_only=True, input=token.encode())
     if p.returncode != 0:
         return p.returncode
     listening = vscode.parse_port(p.stdout.decode(errors="replace"))
@@ -413,7 +556,9 @@ def start_code(a, proj, t, spec, opts, rt, probe) -> int:
             tunnel.start_background(name, t.remote, [tunnel.parse_forward(spec_s)], [spec_s])
             st["local_port"] = local
             vscode.save_state(proj.name, st)
-        if not _wait_http(local):
+        with _progress("waiting for VS Code to answer"):
+            answered = _wait_http(local)
+        if not answered:
             raise vscode.VscodeError(f"VS Code is running on {t.remote.name}, but the tunnel to it isn't "
                                      f"answering; see lumy tunnel ls")
     link = vscode.url(local, token)
@@ -498,14 +643,16 @@ def cmd_ports(a) -> int:
 
 
 def _pull(proj, t, path: str) -> None:
+    """Into the project; for a project that lives on the remote, into the current folder."""
     rel = Path(path)
-    if rel.is_absolute():
+    if rel.is_absolute() and not proj.remote_only:
         rel = rel.resolve().relative_to(proj.root)
-    if ".." in rel.parts:
+    if rel.is_absolute() or ".." in rel.parts:
         raise project.ProjectError(f"{path}: must be inside the project")
     if t.remote.is_local:
         return
-    t.sync_down(f"work/{proj.name}/{rel.as_posix()}", proj.root / rel.parent)
+    t.sync_down(f"{t.dest(proj.name)}/{rel.as_posix()}",
+                (Path.cwd() if proj.remote_only else proj.root) / rel.parent)
     _say(f"pulled {rel}")
 
 
@@ -538,8 +685,7 @@ def cmd_folders(a) -> int:
 
 
 def cmd_pull(a) -> int:
-    proj = project.load(Path(a.root) if a.root else None)
-    t = transport.connect(remotes.Store.load().get(a.remote, proj.config.get("remote")))
+    proj, _, t = _open(a, need_compute=False)
     for path in a.paths:
         _pull(proj, t, path)
     return 0
@@ -554,10 +700,7 @@ def _need_compute(remote: remotes.Remote) -> remotes.Remote:
 
 
 def _simple(a):
-    proj = project.load(Path(a.root) if a.root else None)
-    remote = _need_compute(remotes.Store.load().get(a.remote, proj.config.get("remote")))
-    t = transport.connect(remote)
-    return proj, remote, t
+    return _open(a)
 
 
 def cmd_jobs(a) -> int:
@@ -681,8 +824,21 @@ def _code_flags(p: argparse.ArgumentParser) -> None:
                    help=f"accept the VS Code Server license ({vscode.LICENSE_URL}) without asking")
 
 
+def _dir_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-C", dest="cdir", metavar="DIR",
+                   help="work as if started in DIR (like git -C); REMOTE:PATH = that folder on the remote")
+
+
+def _remote_path_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--remote-path", metavar="PATH",
+                   help="keep the remote copy in this folder there (~/x or /x) instead of lumy's work dir; "
+                        "`local`: that machine's local disk")
+
+
 def _env_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-r", "--remote")
+    _dir_flag(p)
+    _remote_path_flag(p)
     p.add_argument("--root", help="project root (default: git top level / nearest spec)")
     p.add_argument("--spec", choices=envspec.KINDS, help="environment kind (default: detect)")
     p.add_argument("--python", help="Python version for generated images (default: from the project)")
@@ -699,6 +855,8 @@ def _env_flags(p: argparse.ArgumentParser) -> None:
 
 def _where(p: argparse.ArgumentParser) -> None:
     p.add_argument("-r", "--remote")
+    _dir_flag(p)
+    _remote_path_flag(p)
     p.add_argument("--root")
 
 
@@ -711,15 +869,20 @@ def register(sub) -> None:
     ra.add_argument("host", help="user@host or an ~/.ssh/config alias")
     ra.add_argument("--port", type=int)
     ra.add_argument("--identity")
-    ra.add_argument("--jump", help="ssh -J bastion")
+    ra.add_argument("--via", metavar="REMOTE", help="reach it through another remote here (chains)")
+    ra.add_argument("--jump", help="ssh -J bastion (your own ssh setup for that hop)")
     ra.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
     ra.add_argument("--gpus", default="auto", choices=remotes.GPUS)
-    ra.add_argument("--workdir", default=".lumy")
+    ra.add_argument("--workdir", default=".lumy", help="~-relative or absolute; `local`: its local disk")
     ra.add_argument("-o", "--ssh-option", action="append", help="Key=value (repeatable)")
     ra.add_argument("--default", action="store_true")
     ra.add_argument("--kex", default="pq", choices=remotes.KEX_MODES,
                     help="pq (default): post-quantum hybrid key exchange only; prefer; classic")
     ra.set_defaults(fn=cmd_remote_add)
+    rw = r.add_parser("workdir", help="where lumy keeps its copies on that machine")
+    rw.add_argument("name")
+    rw.add_argument("path", nargs="?", help="~-relative or absolute; `local`: /var/tmp/lumy-<uid> (local disk)")
+    rw.set_defaults(fn=cmd_remote_workdir)
     rk = r.add_parser("kex", help="key exchange: pq (post-quantum only), prefer, classic")
     rk.add_argument("name")
     rk.add_argument("mode", nargs="?", choices=remotes.KEX_MODES)
@@ -736,7 +899,10 @@ def register(sub) -> None:
     rc.set_defaults(fn=cmd_remote_check)
     r.add_parser("ssh-config").set_defaults(fn=cmd_remote_ssh_config)
 
+    path_help = ("project folder, or a folder inside one to start in (default: here); "
+                 "REMOTE:PATH or :PATH (default remote) = a folder on the remote, used as it is, no sync")
     up = sub.add_parser("up", help="sync, build/start the env, open a shell")
+    up.add_argument("where", nargs="?", metavar="PATH", help=path_help)
     _env_flags(up)
     up.add_argument("--no-shell", action="store_true", help="just get it ready")
     up.add_argument("--no-sync", action="store_true")
@@ -746,6 +912,7 @@ def register(sub) -> None:
     up.set_defaults(fn=cmd_up)
 
     co = sub.add_parser("code", help="VS Code in the browser, running in the env, over the lumy link")
+    co.add_argument("where", nargs="?", metavar="PATH", help=path_help + "; VS Code opens that folder")
     _env_flags(co)
     co.add_argument("--no-sync", action="store_true")
     co.add_argument("--pick", action="store_true", help="choose the folders to sync first (checkboxes)")
@@ -754,6 +921,7 @@ def register(sub) -> None:
     co.set_defaults(fn=cmd_code)
 
     sh = sub.add_parser("shell", help="shell in the env (no sync)")
+    sh.add_argument("where", nargs="?", metavar="PATH", help=path_help)
     _env_flags(sh)
     sh.set_defaults(fn=cmd_shell)
 
@@ -781,6 +949,7 @@ def register(sub) -> None:
 
     fo = sub.add_parser("folders", help="choose which top-level folders are synced (checkboxes)")
     fo.add_argument("--root")
+    _dir_flag(fo)
     fo.add_argument("--spec", choices=envspec.KINDS)
     fo.add_argument("--show", action="store_true", help="list the current choice, don't ask")
     fo.add_argument("--all", action="store_true", help="sync everything again")
@@ -819,6 +988,7 @@ def register(sub) -> None:
     to.add_argument("--project", action="store_true",
                     help="also forward this project's published container ports to the same local ports")
     to.add_argument("--root")
+    _dir_flag(to)
     to.set_defaults(fn=cmd_tunnel_open)
     tn.add_parser("ls").set_defaults(fn=cmd_tunnel_ls)
     ts = tn.add_parser("stop")
@@ -834,9 +1004,10 @@ def register(sub) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     from . import __version__
-    p = argparse.ArgumentParser(prog="lumy", description=__doc__.splitlines()[0],
+    p = argparse.ArgumentParser(prog="lumy", description=__doc__.splitlines()[0], epilog=OVERVIEW,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=f"lumy-link {__version__}")
+    p.add_argument("-C", dest="gdir", metavar="DIR", help="work as if started in DIR (like git -C)")
     register(p.add_subparsers(dest="cmd", required=True))
     return p
 
@@ -844,6 +1015,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        d = getattr(args, "where", None) or getattr(args, "cdir", None) or args.gdir
+        args.explicit_dir = bool(d)
+        m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_-]*)?:(.*)", d or "")
+        if m and not Path(d).expanduser().exists():
+            if args.fn.__name__.removeprefix("cmd_") not in REMOTE_TARGET_CMDS:
+                raise project.ProjectError(f"REMOTE:PATH works with {', '.join(REMOTE_TARGET_CMDS)}")
+            name = m.group(1)
+            if name and getattr(args, "remote", None) not in (None, name):
+                raise project.ProjectError(f"{d}: and -r {args.remote}: pick one machine")
+            args.remote = getattr(args, "remote", None) or name
+            args.remote_target = transport.remote_folder(m.group(2) or "~")
+            d = None
+        if d:
+            p = Path(d).expanduser()
+            if not p.is_dir():
+                raise project.ProjectError(f"{d}: not a folder")
+            os.chdir(p)
         return args.fn(args)
     except ERRORS as e:
         print(f"error: {e}", file=sys.stderr)

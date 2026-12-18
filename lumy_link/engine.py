@@ -65,6 +65,38 @@ class EngineError(RuntimeError):
     pass
 
 
+# Rootless podman keeps images under ~/.local/share/containers. On a network home (university
+# pools, clusters) that is slow, quota-limited and makes overlay builds fail, so lumy's own runs
+# use a local folder that only this user owns; your own podman setup is left alone.
+_STORAGE = r"""lumy_storage() {
+  [ -z "${CONTAINERS_STORAGE_CONF:-}" ] || return 0
+  "$1" --version 2>/dev/null | grep -qi podman || return 0
+  g=$("$1" info --format '{{.Store.GraphRoot}}' 2>/dev/null) || return 0
+  [ -n "$g" ] || return 0
+  while [ ! -e "$g" ] && [ "$g" != / ]; do g=$(dirname "$g"); done
+  case "$(stat -f -c %T "$g" 2>/dev/null)" in nfs*|cifs|smb*|autofs|fuse*|afs|lustre|gpfs|ceph) ;; *) return 0 ;; esac
+  for base in ${LUMY_STORAGE_BASES:-/var/tmp /tmp}; do
+    case "$(stat -f -c %T "$base" 2>/dev/null)" in ""|nfs*|cifs|smb*|autofs|fuse*|afs|lustre|gpfs|ceph|tmpfs|ramfs) continue ;; esac
+    [ "$(df -Pk "$base" 2>/dev/null | awk 'NR==2 {print $4}')" -ge 2000000 ] 2>/dev/null || continue
+    L="$base/lumy-$(id -u)"
+    mkdir -m 700 "$L" 2>/dev/null || true
+    [ -d "$L" ] && [ ! -L "$L" ] && [ -O "$L" ] || continue
+    chmod 700 "$L"; mkdir -p "$L/storage" "$L/run"
+    [ -f "$L/storage.conf" ] || printf 'lumy: your home is a network drive; container images go to %s instead\n' "$L" >&2
+    printf '[storage]\ndriver = "overlay"\ngraphroot = "%s/storage"\nrunroot = "%s/run"\n' "$L" "$L" > "$L/storage.conf"
+    export CONTAINERS_STORAGE_CONF="$L/storage.conf"
+    return 0
+  done
+}"""
+
+
+def storage_prelude(runtime: str) -> str:
+    """Shell lines that move podman's storage off a network home for this script."""
+    if runtime not in ("docker", "podman"):
+        return ""
+    return _STORAGE + f"\nlumy_storage {runtime}\n"
+
+
 def parse_probe(text: str) -> dict[str, str]:
     out = {}
     for line in text.splitlines():
@@ -274,7 +306,7 @@ def ensure_script(req: Request) -> str:
 def exec_script(req: Request) -> str:
     ws = container_workspace(req.spec, req.project_dir_name)
     return "\n".join(["set -e", 'log() { printf "lumy: %s\\n" "$*" >&2; }', f"RT={req.runtime}",
-                      f"W={req.workspace}", _container_exec(req, ws)]) + "\n"
+                      storage_prelude(req.runtime), f"W={req.workspace}", _container_exec(req, ws)]) + "\n"
 
 
 _PORT_LINE = re.compile(r"^LUMY_PORT (\d+)/tcp -> (?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)$")
@@ -388,6 +420,7 @@ def _container_script(req: Request) -> str:
         "set -e",
         'log() { printf "lumy: %s\\n" "$*" >&2; }',
         f"RT={req.runtime}",
+        storage_prelude(req.runtime),
         f"W={req.workspace}",
         'mkdir -p "$W"/.lumy/jobs',
         f"GPUS={Q(gpus)}",
@@ -468,7 +501,7 @@ def _devcontainer_cli_script(req: Request) -> str:
     up = f'devcontainer up --workspace-folder "$W" {idl} >&2'
     cmd = req.command if req.command is not None else _shell_cmd()
     ex = f'devcontainer exec --workspace-folder "$W" {idl} {shlex.join(cmd)}'
-    s = ["set -e", f"W={req.workspace}", 'mkdir -p "$W"/.lumy/jobs', up]
+    s = ["set -e", storage_prelude("docker"), f"W={req.workspace}", 'mkdir -p "$W"/.lumy/jobs', up]
     if req.detach_id:
         jid = req.detach_id
         s.append(f'nohup {ex} > "$W"/.lumy/jobs/{jid}.log 2>&1 < /dev/null &')
@@ -542,20 +575,20 @@ def _host_script(req: Request) -> str:
 # ------------------------------------------------------------- other scripts
 
 def ports_script(runtime: str, project: str) -> str:
-    return f"{runtime} port {Q('lumy-' + project)} 2>/dev/null | sed 's/^/LUMY_PORT /' || true\n"
+    return storage_prelude(runtime) + f"{runtime} port {Q('lumy-' + project)} 2>/dev/null | sed 's/^/LUMY_PORT /' || true\n"
 
 
 def status_script(runtime: str, project: str | None) -> str:
     flt = f"label=lumy.dev.project={Q(project)}" if project else "label=lumy.dev.project"
     if runtime == "host":
         return "echo 'runtime: host (no containers)'\n"
-    return (f"{runtime} ps -a --filter {flt} --format "
+    return storage_prelude(runtime) + (f"{runtime} ps -a --filter {flt} --format "
             "'{{.Names}}\t{{.Status}}\t{{.Image}}'\n")
 
 
 def down_script(runtime: str, project: str, workspace: str, *, remove: bool, purge: bool) -> str:
     name = Q(f"lumy-{project}")
-    s = ["set -e", f"W={workspace}"]
+    s = ["set -e", storage_prelude(runtime), f"W={workspace}"]
     if runtime != "host":
         if remove or purge:
             s.append(f"{runtime} rm -f {name} >/dev/null 2>&1 || true")

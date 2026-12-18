@@ -22,7 +22,10 @@ from pathlib import Path
 from .remotes import Remote
 
 DEFAULT_EXCLUDES = (".venv", "venv", "__pycache__", "*.pyc", ".mypy_cache", ".pytest_cache",
-                    ".ruff_cache", "node_modules", ".lumy", ".DS_Store")
+                    ".ruff_cache", "node_modules", ".lumy", ".DS_Store", ".cache",
+                    # credentials never leave this device, even when the project is a home folder
+                    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".git-credentials",
+                    ".pypirc")
 # Hybrid post-quantum key exchanges, strongest first (OpenSSH 9.9+ / 8.5+).
 _SNTRUP = "sntrup761x25519-sha512"
 PQ_KEX = ("mlkem768x25519-sha256", _SNTRUP, _SNTRUP + "@" + "openssh.com")   # (split: not an address)
@@ -53,6 +56,74 @@ def kex_options(mode: str, name: str = "NAME") -> list[str]:
 
 def is_pq(kex: str) -> bool:
     return kex in PQ_KEX
+
+
+def via_chain(r: Remote, lookup=None) -> list[Remote]:
+    """The hops in front of r, nearest last."""
+    if lookup is None:
+        from .remotes import Store
+        lookup = Store.load().remotes.get
+    chain, seen, cur = [], {r.name}, r
+    while cur.via:
+        hop = lookup(cur.via)
+        if hop is None:
+            raise TransportError(f"{cur.name}: via {cur.via!r} is not a remote here (lumy remote ls)")
+        if hop.name in seen:
+            raise TransportError(f"{r.name}: via loop ({' -> '.join([*seen, hop.name])})")
+        seen.add(hop.name)
+        chain.insert(0, hop)
+        cur = hop
+    return chain
+
+
+def proxy_command(r: Remote, lookup=None) -> str:
+    """`ssh <hop's own options> -W %h:%p hop`; a hop with its own via nests the same way.
+    ssh expands % tokens in ProxyCommand, so literal ones are doubled."""
+    hop = via_chain(r, lookup)[-1]
+    args = ["ssh", *unshared(SshTransport(hop, lookup).ssh_opts()), "-o", "ClearAllForwardings=yes", "-T"]
+    q = shlex.join([a.replace("%", "%%") for a in args])
+    return f"{q} -W %h:%p -- {shlex.quote(hop.host.replace('%', '%%'))}"
+
+
+def config_problem(opts: list[str], host: str) -> str | None:
+    """A hint if ssh refuses to start because of the ssh config itself."""
+    try:
+        p = subprocess.run(["ssh", "-G", *opts, "--", host], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode == 0:
+        return None
+    m = re.search(r"^(\S+): line (\d+): Bad configuration option: (\S+)", p.stderr, re.MULTILINE)
+    if m:
+        f, line, opt = m.groups()
+        try:                              # ssh reports it lowercased; name it as written
+            written = Path(f).expanduser().read_text().splitlines()[int(line) - 1].split()[0].split("=")[0]
+            opt = written if written.lower() == opt.lower() else opt
+        except (OSError, IndexError, ValueError):
+            pass
+        return (f"{f} line {line}: this ssh doesn't know {opt!r} (an option from another OpenSSH, e.g. "
+                f"macOS's UseKeychain). Add `IgnoreUnknown {opt}` as the first line of {f}")
+    first = p.stderr.strip().splitlines()[:1]
+    return f"ssh rejects its config: {first[0]}" if first else None
+
+
+def remote_folder(path: str) -> str:
+    """A folder on the remote as the user wrote it: absolute, or ~/... (relative means under ~, like scp)."""
+    p = path.strip()
+    if not p or any(c in p for c in "\0\n\r") or p.startswith("~") and not (p == "~" or p.startswith("~/")):
+        raise TransportError(f"bad remote folder {path!r} (use /abs/path or ~/path)")
+    p = p if p.startswith(("/", "~")) else f"~/{p}"
+    return p.rstrip("/") or "/"
+
+
+def remote_dir_expr(p: str) -> str:
+    """Shell expression for a remote_folder() path."""
+    if p == "~":
+        return '"$HOME"'
+    if p.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(p[2:])
+    return shlex.quote(p)
 
 
 def unshared(opts: list[str]) -> list[str]:
@@ -111,6 +182,10 @@ def _git_files(root: Path) -> list[str] | None:
 
 class Transport:
     remote: Remote
+    at: str | None = None
+
+    def dest(self, project: str) -> str:
+        return f"work/{project}"
 
     def remote_base(self) -> str:
         """Shell expression for the remote work dir (unquoted $HOME, quoted rest)."""
@@ -165,10 +240,13 @@ class LocalTransport(Transport):
 
 
 class SshTransport(Transport):
-    def __init__(self, remote: Remote):
+    at: str | None = None              # remote_folder() to use as the workspace
+
+    def __init__(self, remote: Remote, lookup=None):
         if not shutil.which("ssh"):
             raise TransportError("ssh not found on this machine (install OpenSSH client)")
         self.remote = remote
+        self.lookup = lookup
         self.cm_dir = control_dir()
 
     def ssh_opts(self) -> list[str]:
@@ -181,6 +259,8 @@ class SshTransport(Transport):
             o += ["-i", os.path.expanduser(r.identity), "-o", "IdentitiesOnly=yes"]
         if r.jump:
             o += ["-J", r.jump]
+        if r.via:
+            o += ["-o", "ProxyCommand=" + proxy_command(r, self.lookup)]
         o += kex_options(r.kex, r.name)
         for opt in r.ssh_options:
             o += ["-o", opt]
@@ -204,6 +284,9 @@ class SshTransport(Transport):
         argv = self.ssh_argv(script, tty=tty, forwards=forwards)
         p = subprocess.run(argv, check=False, **_stdin(input, stdin), **_capture(capture, stdout_only))
         if p.returncode == 255 and check:
+            cfg = config_problem(self.ssh_opts(), self.remote.host)
+            if cfg:
+                raise TransportError(cfg)
             raise TransportError(f"ssh to {self.remote.host} failed (exit 255)"
                                  + (f": {p.stderr.decode(errors='replace').strip()}" if p.stderr else "")
                                  + self._kex_hint())
@@ -229,19 +312,34 @@ class SshTransport(Transport):
 
     def _remote_path(self, rel: str) -> str:
         """rsync's host:path, relative paths land under the remote $HOME."""
+        if rel.startswith("/"):
+            return f"{self.remote.host}:{rel}"
+        if rel.startswith("~"):
+            return f"{self.remote.host}:{rel[2:] or '.'}"
         w = self.remote.workdir
         path = f"{w.rstrip('/')}/{rel}" if w.startswith("/") else f"{w}/{rel}"
         return f"{self.remote.host}:{path}"
 
     def workspace(self, project, root):
-        return f"{self.remote_base()}/work/{shlex.quote(project)}"
+        return self._expr(self.at or f"work/{project}")
+
+    def dest(self, project: str) -> str:
+        """Where the project goes: a chosen folder (~/x or /x), else work/<project> under the workdir."""
+        return self.at or f"work/{project}"
+
+    def _expr(self, rel: str) -> str:
+        if rel.startswith(("/", "~")):
+            return remote_dir_expr(rel)
+        return f"{self.remote_base()}/{shlex.quote(rel)}"
 
     def sync_up(self, root, dest_rel, *, excludes=(), delete=False, skip_top=()):
         """skip_top: top-level folders not to copy (and never to delete there)."""
-        self.run(f"mkdir -p {self.remote_base()}/{shlex.quote(dest_rel)}")
+        self._guard_workdir()
+        self.run(f"mkdir -p {self._expr(dest_rel)}")
         files = _git_files(root)
+        own = lumy_config_rel(root)
         if files is not None:
-            files = [f for f in files if not _skipped(f, skip_top)]
+            files = [f for f in files if not _skipped(f, skip_top) and not (own and f.startswith(f"{own}/"))]
         excl = [*DEFAULT_EXCLUDES, *excludes]
         if shutil.which("rsync") and self._remote_has("rsync"):
             argv = ["rsync", "-az", "--human-readable", "-e", self._rsync_e()]
@@ -250,25 +348,51 @@ class SshTransport(Transport):
                 argv += ["--files-from=-", "--from0"]
             else:
                 argv += [f"--exclude=/{d}/" for d in sorted(skip_top)]   # anchored: top level only
+                argv += [f"--exclude=/{own}/"] if own else []
                 argv += [f"--exclude={e}" for e in excl]
                 if delete:
                     argv += ["--delete"]
             argv += ["--", f"{root}/", self._remote_path(dest_rel) + "/"]
             stdin = b"\0".join(f.encode() for f in files) if files is not None else None
-            p = subprocess.run(argv, check=False,
+            p = subprocess.run(argv, check=False, stderr=subprocess.PIPE,
                                **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
             if p.returncode != 0:
-                raise TransportError(f"rsync to {self.remote.name} failed (exit {p.returncode})")
+                raise TransportError(self._copy_failed(p.returncode, p.stderr.decode(errors="replace").splitlines()))
             if delete and files is not None:
                 self._delete_missing(root, dest_rel, files, skip_top)
             return
         self._tar_up(root, dest_rel, files, excl, skip_top)
 
+    def _copy_failed(self, rc: int, lines: list[str]) -> str:
+        for line in lines[:5]:
+            print(line, file=sys.stderr)
+        if len(lines) > 5:
+            print(f"... and {len(lines) - 5} more", file=sys.stderr)
+        msg = f"copying to {self.remote.name} failed (exit {rc})"
+        if any("quota exceeded" in x.lower() or "no space left" in x.lower() for x in lines):
+            msg += (f": {self.remote.name} is out of space where lumy keeps its copy ({self.remote.workdir}). "
+                    "Free some there, or keep lumy's copies on that machine's local disk: "
+                    f"lumy remote workdir {self.remote.name} local")
+        return msg
+
+    def _guard_workdir(self) -> None:
+        """A work dir in a shared temp folder must be ours: nobody else may plant it first."""
+        w = self.at if self.at and self.at.startswith("/") else self.remote.workdir
+        if not w.startswith(("/tmp/", "/var/tmp/")):
+            return
+        top = "/".join(w.split("/")[:3])
+        q = shlex.quote(top)
+        p = self.run(f'mkdir -m 700 {q} 2>/dev/null || true; [ -d {q} ] && [ ! -L {q} ] && [ -O {q} ]',
+                     check=False)
+        if p.returncode != 0:
+            raise TransportError(f"{top} on {self.remote.name} exists but isn't yours; pick another "
+                                 f"work dir (lumy remote workdir {self.remote.name} PATH)")
+
     def _delete_missing(self, root, dest_rel, files, skip_top=()):
         """With --files-from rsync can't delete; remove remote files git no longer lists.
         Folders you chose not to sync are left alone."""
         keep = "\n".join(files)
-        dest = f"{self.remote_base()}/{shlex.quote(dest_rel)}"
+        dest = self._expr(dest_rel)
         protect = "".join(f" ! -path {shlex.quote('./' + d + '/*')}" for d in sorted(skip_top))
         script = (f"cd {dest} && find . -type f ! -path './.lumy/*' ! -path './.git/*'{protect} | sed 's#^\\./##' "
                   f"| sort > /tmp/.lumy-have.$$ && sort > /tmp/.lumy-keep.$$ && "
@@ -277,20 +401,60 @@ class SshTransport(Transport):
         self.run(script, input=(keep + "\n").encode())
 
     def _tar_up(self, root, dest_rel, files, excl, skip_top=()):
-        import io
+        """Without rsync: stream a tar of what changed since the last sync here (never deletes)."""
+        import gzip
+        import json
+        import secrets
         import tarfile
+        import time
         if files is None:
-            files = [str(p.relative_to(root)) for p in root.rglob("*")
-                     if p.is_file() and not _excluded(str(p.relative_to(root)), excl)
-                     and not _skipped(str(p.relative_to(root)), skip_top)]
+            files = walk_files(root, excl, skip_top)
         else:
             files = [f for f in files if not _excluded(f, excl)]
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for f in files:
-                tar.add(root / f, arcname=f, recursive=False)
-        dest = f"{self.remote_base()}/{shlex.quote(dest_rel)}"
-        self.run(f"mkdir -p {dest} && tar xzf - -C {dest}", input=buf.getvalue())
+        dest = self._expr(dest_rel)
+        state = cache_dir() / "sync" / f"{self.remote.name}-{_digest(f'{self.remote.host}:{dest}')}.json"
+        old = json.loads(state.read_text()) if state.is_file() else {}
+        have = self.run(f"cat {dest}/.lumy/sync-token 2>/dev/null || true", capture=True,
+                        check=False).stdout.decode(errors="replace").strip()
+        sent = old.get("files", {}) if old.get("token") and have == old["token"] else {}
+        stats = {}
+        for f in files:
+            try:
+                st = os.lstat(root / f)
+            except OSError:
+                continue
+            stats[f] = [st.st_size, st.st_mtime_ns]
+        todo = [f for f in stats if sent.get(f) != stats[f]]
+        if todo:
+            total = sum(stats[f][0] for f in todo)
+            print(f"lumy: sending {len(todo)} changed file(s), {_human(total)} (no rsync here: tar)",
+                  file=sys.stderr, flush=True)
+            proc = subprocess.Popen(self.ssh_argv(f"mkdir -p {dest} && tar xzf - -C {dest}"), stdin=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+            errs = _drain(proc.stderr)
+            done, last = 0, time.monotonic()
+            try:
+                with gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=1) as gz, \
+                        tarfile.open(fileobj=gz, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+                    for f in todo:
+                        try:
+                            tar.add(root / f, arcname=f, recursive=False)
+                        except OSError as e:
+                            print(f"lumy: skipped {f}: {e.strerror}", file=sys.stderr)
+                        done += stats[f][0]
+                        if time.monotonic() - last > 5:
+                            print(f"lumy: sent {_human(done)} of {_human(total)}", file=sys.stderr, flush=True)
+                            last = time.monotonic()
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            if proc.wait() != 0:
+                errs.join(5)
+                raise TransportError(self._copy_failed(proc.returncode, errs.lines))
+        token = secrets.token_hex(8)
+        self.run(f"mkdir -p {dest}/.lumy && printf %s {token} > {dest}/.lumy/sync-token")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"token": token, "files": stats}))
 
     def sync_down(self, src_rel, local):
         local.parent.mkdir(parents=True, exist_ok=True)
@@ -318,6 +482,64 @@ def _capture(capture: bool, stdout_only: bool) -> dict:
     if stdout_only:
         return {"stdout": subprocess.PIPE}
     return {}
+
+
+class _drain:
+    """Read a pipe in the background (so the other side never blocks on it); keep its lines."""
+
+    def __init__(self, pipe):
+        import threading
+        self.lines: list[str] = []
+        self._t = threading.Thread(target=self._read, args=(pipe,), daemon=True)
+        self._t.start()
+
+    def _read(self, pipe):
+        for raw in pipe:
+            self.lines.append(raw.decode(errors="replace").rstrip())
+
+    def join(self, timeout: float) -> None:
+        self._t.join(timeout)
+
+
+def _digest(s: str) -> str:
+    import hashlib
+    return hashlib.sha256(s.encode()).hexdigest()[:12]
+
+
+def _human(n: float) -> str:
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n / 1024:.1f} GB" if n >= 1024 else f"{n:.1f} MB"
+
+
+def lumy_config_rel(root: Path) -> str | None:
+    """lumy's own config (device keys) relative to root, if the project contains it."""
+    from .remotes import store_path
+    try:
+        return store_path().parent.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def walk_files(root: Path, excl, skip_top=()) -> list[str]:
+    """Files under root, pruning excluded folders instead of walking into them."""
+    out, own = [], lumy_config_rel(root)
+    for d, dirs, names in os.walk(root):
+        rel = Path(d).relative_to(root)
+        keep = []
+        for n in dirs:
+            r = (rel / n).as_posix()
+            if _excluded(r, excl) or (rel == Path(".") and n in skip_top) or r == own:
+                continue
+            if os.path.islink(os.path.join(d, n)):
+                out.append(r)                      # the link itself, not what it points to
+            else:
+                keep.append(n)
+        dirs[:] = keep
+        out += [(rel / n).as_posix() for n in names if not _excluded((rel / n).as_posix(), excl)]
+    return sorted(out)
 
 
 def _skipped(rel: str, skip_top) -> bool:

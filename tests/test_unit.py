@@ -433,7 +433,7 @@ def test_authorized_keys_add_replace_list_remove(tmp_path):
     assert lines[0] == "ssh-ed25519 AAAAother someone@else" and len(lines) == 2
     rows = link.parse_list(_ak_run(link.remote_script("list", dev["id"], ak=str(ak))))
     assert rows == [{"id": dev["id"], "name": dev["name"], "type": "ssh-ed25519", "compute": False,
-                     "share": True, "restricted": True, "key": pub}]
+                     "share": True, "restricted": True, "key": pub, "jump_to": []}]
     _ak_run(link.remote_script("remove", dev["id"], ak=str(ak)))
     assert ak.read_text() == "ssh-ed25519 AAAAother someone@else\n"
     with pytest.raises(link.LinkError):
@@ -777,3 +777,325 @@ def test_pairing_request_expires(monkeypatch):
     monkeypatch.setattr(link.time, "time", lambda: 10**10)
     with pytest.raises(link.LinkError, match="over a day old"):
         link.accept_reply(_reply(req))
+
+
+# ------------------------------------------------------------- via (jump hops)
+
+def test_via_proxy_command_nests_and_escapes(monkeypatch):
+    monkeypatch.setattr(transport, "local_pq_kex", lambda: ("mlkem768x25519-sha256",))
+    hops = {"b1": remotes.Remote(name="b1", host="me@b1.example.org", identity="/k/b1%x"),
+            "b2": remotes.Remote(name="b2", host="me@b2.example.org", via="b1"),
+            "t": remotes.Remote(name="t", host="me@t.example.org", via="b2")}
+    pc = transport.proxy_command(hops["t"], hops.get)
+    assert pc.endswith("-W %h:%p -- me@b2.example.org")
+    inner = [a for a in shlex.split(pc) if a.startswith("ProxyCommand=")]
+    assert len(inner) == 1 and inner[0].endswith("-W %%h:%%p -- me@b1.example.org")   # expanded one level down
+    assert "/k/b1%%%%x" in inner[0]                       # literal % survives two expansions
+    assert "ControlPath=none" in pc and "KexAlgorithms=mlkem768x25519-sha256" in pc
+    assert [h.name for h in transport.via_chain(hops["t"], hops.get)] == ["b1", "b2"]
+    loop = {"a": remotes.Remote(name="a", host="h", via="b"), "b": remotes.Remote(name="b", host="h", via="a")}
+    with pytest.raises(transport.TransportError, match="loop"):
+        transport.via_chain(loop["a"], loop.get)
+    with pytest.raises(transport.TransportError, match="not a remote"):
+        transport.via_chain(remotes.Remote(name="x", host="h", via="nope"), {}.get)
+
+
+def test_via_validation():
+    for kw, msg in (({"via": "x", "jump": "j"}, "either via or jump"), ({"via": "self"}, "another remote"),
+                    ({"via": "a b"}, "another remote"),
+                    ({"link": {"compute": True, "share": True, "jump_to": ["h:22; x"]}}, "jump_to")):
+        with pytest.raises(remotes.RemoteError, match=msg):
+            remotes.Remote(name="self", host="h", **kw).validate()
+
+
+def test_jump_permission_in_key_line(tmp_path):
+    line = link.authorized_line("ssh-ed25519 " + "A" * 68, False, False, jump_to=["10.0.0.5:22", "[fd00::1]:2222"])
+    assert 'permitopen="10.0.0.5:22"' in line and 'permitopen="[fd00::1]:2222"' in line
+    assert line.startswith('restrict,port-forwarding,permitopen="127.0.0.1:*"')
+    with pytest.raises(link.LinkError):
+        link.authorized_line("ssh-ed25519 AAAA", True, True, jump_to=['x" ,command="sh'])
+    rows = link.parse_list("LUMY_KEY " + line)
+    assert rows[0]["jump_to"] == ["10.0.0.5:22", "[fd00::1]:2222"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs a pty")
+def test_checklist_redraw_in_a_narrow_terminal():
+    """Lines wider than the terminal wrap; the redraw must still land exactly on the old frame."""
+    import fcntl
+    import pty
+    import struct
+    import sys
+    import termios
+    import time
+    long = ["Compute: run code, shells and containers there (lumy up / run)",
+            "Device sharing: publish this device's ports there (reverse tunnels)"]
+    code = ("from lumy_link.checklist import checklist; "
+            f"print('RESULT', checklist('Link this device (a-rather-long-device-name) to me@gpu.example.org:', "
+            f"{long!r}, [True, True]))")
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, "-c", code])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+    out = b""
+    for keys in (b"\x1b[B", b" ", b"\x1b[A", b"\r"):
+        time.sleep(0.4)
+        os.write(fd, keys)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    os.waitpid(pid, 0)
+    text = out.decode(errors="replace")
+    assert "RESULT [True, False]" in text
+    frames = re.split(r"\x1b\[(\d+)A", text.split("RESULT")[0])
+    # frames = [frame0, up0, frame1, up1, ...]: each move up must equal the rows the frame before used.
+    for prev, up in zip(frames[::2], frames[1:][::2], strict=False):
+        assert int(up) == prev.count("\r\n"), (up, prev)
+    for frame in frames[::2]:
+        for line in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame).split("\r\n"):
+            assert len(line) < 40, line                  # nothing left for the terminal to wrap
+
+
+def test_fit_wraps_items_under_their_text():
+    rows = checklist.fit(["Title that is quite long for a narrow terminal window",
+                          "  > [x] 2. Device sharing: publish this device's ports there (reverse tunnels)", ""], 40)
+    assert all(len(r) < 40 for r in rows) and rows[-1] == ""
+    item = [r for r in rows if r.startswith(("  > [x] 2.", "           "))]
+    assert len(item) >= 2 and all(r.startswith("           ") for r in item[1:])
+
+
+def test_config_problem_names_the_fix(tmp_path):
+    cfg = tmp_path / "config"
+    cfg.write_text("Host *\n    UseKeychain yes\n")
+    hint = transport.config_problem(["-F", str(cfg)], "h.example.org")
+    assert "line 2" in hint and "IgnoreUnknown UseKeychain" in hint
+    cfg.write_text("IgnoreUnknown UseKeychain\nHost *\n    UseKeychain yes\n")
+    assert transport.config_problem(["-F", str(cfg)], "h.example.org") is None
+
+
+def test_authorized_keys_one_line_per_key_in_a_shared_home(tmp_path):
+    ak = tmp_path / "authorized_keys"
+    ak.write_text("ssh-ed25519 AAAAother someone@else\n")
+    dev = link.device()
+    k1, k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOne", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITwo"
+    _ak_run(link.remote_script("add", dev["id"], link.authorized_line(k1, True, True, jump_to=["h.example.org:22"]),
+                               str(ak)))
+    _ak_run(link.remote_script("add", dev["id"], link.authorized_line(k2, True, False), str(ak)))
+    rows = link.parse_list(_ak_run(link.remote_script("list", dev["id"], ak=str(ak))))
+    assert sorted(r["key"] for r in rows) == [k1, k2]
+    _ak_run(link.remote_script("remove", dev["id"], ak=str(ak), key=k2.split()[1]))
+    rows = link.parse_list(_ak_run(link.remote_script("list", dev["id"], ak=str(ak))))
+    assert [(r["key"], r["jump_to"]) for r in rows] == [(k1, ["h.example.org:22"])]
+    _ak_run(link.remote_script("remove", dev["id"], ak=str(ak)))
+    assert ak.read_text() == "ssh-ed25519 AAAAother someone@else\n"
+    with pytest.raises(link.LinkError):
+        link.remote_script("remove", dev["id"], ak=str(ak), key="x' ; rm -rf ~")
+
+
+def test_proxycommand_none_is_allowed():
+    remotes.Remote(name="x", host="h", ssh_options=["ProxyCommand=none", "ProxyJump=none"]).validate()
+    with pytest.raises(remotes.RemoteError):
+        remotes.Remote(name="x", host="h", ssh_options=["ProxyCommand=nc %h %p"]).validate()
+
+
+def test_drop_hop_logs_in_only_while_the_hop_key_still_works(monkeypatch, tmp_path):
+    from lumy_link import link_cli
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / "remotes.yaml"))
+    hop = remotes.Remote(name="x-hop", host="u@h.example.org",
+                         link=link.link_record(link.device()["id"], False, False, "ed25519", None)).validate()
+    logins = []
+    monkeypatch.setattr(link, "close_master", lambda r: None)
+    monkeypatch.setattr(link, "run_bootstrap", lambda r, s, i: logins.append(s) or "LUMY_OK")
+
+    def gone(r):
+        raise link.LinkError("the device key does not work on u@h.example.org: Permission denied (publickey).")
+    monkeypatch.setattr(link, "verify", gone)
+    link_cli._drop_hop(hop, None)
+    assert logins == []
+    monkeypatch.setattr(link, "verify", lambda r: "tunnel-only")
+    link_cli._drop_hop(hop, None)
+    assert len(logins) == 1 and "lumy-device:" in logins[0]
+
+
+def test_path_argument_and_dash_c_change_directory(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "cmd_up", lambda a: seen.append((Path.cwd(), a.explicit_dir)) or 0)
+    monkeypatch.setattr(cli, "cmd_shell", lambda a: seen.append((Path.cwd(), a.explicit_dir)) or 0)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert cli.main(["up", str(tmp_path / "a"), "--no-shell"]) == 0
+    assert cli.main(["-C", str(tmp_path / "b"), "shell"]) == 0
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["up", "--no-shell"]) == 0
+    assert seen == [(tmp_path / "a", True), (tmp_path / "b", True), (tmp_path, False)]
+
+
+def test_approve_finds_the_machine_without_r(monkeypatch, tmp_path):
+    from lumy_link import link_cli
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / "remotes.yaml"))
+    rec = link.link_record(link.device()["id"], True, True, "ed25519", None)
+    st = remotes.Store.load()
+    for n in ("gpu", "lab"):
+        st.remotes[n] = remotes.Remote(name=n, host=f"u@{n}.example.org", link=rec).validate()
+    st.remotes["lab-hop"] = remotes.Remote(name="lab-hop", host="u@login.example.org",
+                                           link={**rec, "hop_for": "lab"}).validate()
+    pick = link_cli._approve_target
+    assert pick(st, {"for": "lab", "name": "phone"}, None).name == "lab"
+    assert pick(st, {"for": "lab", "name": "phone"}, "gpu").name == "gpu"
+    st.default = "gpu"
+    assert pick(st, {"for": "other", "name": "phone"}, None).name == "gpu"
+    st.default = None
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    with pytest.raises(link.LinkError, match="gpu, lab"):
+        pick(st, {"name": "phone"}, None)
+    del st.remotes["gpu"]
+    assert pick(st, {"name": "phone"}, None).name == "lab"
+
+
+def test_remote_folder_forms():
+    rf = transport.remote_folder
+    assert [rf(p) for p in ("thesis", "~/thesis/", "/srv/x", "~")] == ["~/thesis", "~/thesis", "/srv/x", "~"]
+    for bad in ("", "~bob/x", "a\nb"):
+        with pytest.raises(transport.TransportError):
+            rf(bad)
+    assert transport.remote_dir_expr("~/my thesis") == "\"$HOME\"/'my thesis'"
+    assert transport.remote_dir_expr("/srv/x") == "/srv/x"
+
+
+def test_fetch_spec_copies_only_environment_files(tmp_path, monkeypatch):
+    there = tmp_path / "there" / "thesis"
+    (there / ".devcontainer").mkdir(parents=True)
+    (there / ".devcontainer" / "devcontainer.json").write_text('{"image": "python:3.12"}')
+    (there / "pyproject.toml").write_text("[project]\nname='t'\n")
+    (there / "big.bin").write_bytes(b"x" * 1000)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    class T:
+        remote = remotes.Remote(name="box", host="u@box.example.org").validate()
+
+        def run(self, script, check=True, stdout_only=False):
+            return subprocess.run(["sh", "-c", script.replace('"$HOME"', str(tmp_path / "there"))],
+                                  capture_output=True, check=False)
+    root = cli._fetch_spec(T(), "~/thesis")
+    assert root.name == "thesis"
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) == \
+        [".devcontainer/devcontainer.json", "pyproject.toml"]
+    assert envspec.detect(root).kind == "devcontainer"
+    with pytest.raises(project.ProjectError, match="not a folder"):
+        cli._fetch_spec(T(), "~/nope")
+
+
+def _storage_run(tmp_path, fs_types: dict, version="podman version 4.9.3"):
+    """Run the storage prelude with a fake podman and a stat that reports fs_types per path."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    graph = tmp_path / "home" / ".local" / "share" / "containers" / "storage"
+    (bin_ / "podman").write_text(f'#!/bin/sh\ncase "$1" in --version) echo "{version}";; info) echo "{graph}";; esac\n')
+    cases = "".join(f'  "{k}") echo {v};;\n' for k, v in fs_types.items())
+    (bin_ / "stat").write_text(f'#!/bin/sh\neval last=\\${{$#}}\ncase "$last" in\n{cases}  *) echo ext2/ext3;; esac\n')
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    script = engine.storage_prelude("podman") + 'echo "CONF=${CONTAINERS_STORAGE_CONF:-}"\n'
+    env = {"PATH": f"{bin_}:/usr/bin:/bin", "LUMY_STORAGE_BASES": f"{tmp_path / 'local'} {tmp_path / 'ram'}"}
+    (tmp_path / "local").mkdir(exist_ok=True)
+    (tmp_path / "ram").mkdir(exist_ok=True)
+    return subprocess.run(["sh", "-ec", script], capture_output=True, text=True, env=env, check=True)
+
+
+def test_podman_on_a_network_home_builds_on_local_disk(tmp_path):
+    home = str(tmp_path / "home")
+    p = _storage_run(tmp_path, {home: "nfs", str(tmp_path / "ram"): "tmpfs"})
+    local = tmp_path / "local" / f"lumy-{os.getuid()}"
+    assert p.stdout.strip() == f"CONF={local}/storage.conf" and "network drive" in p.stderr
+    assert f'graphroot = "{local}/storage"' in (local / "storage.conf").read_text()
+    assert local.stat().st_mode & 0o077 == 0
+    assert "network drive" not in _storage_run(tmp_path, {home: "nfs"}).stderr      # said once
+
+    assert _storage_run(tmp_path, {home: "ext2/ext3"}).stdout.strip() == "CONF="      # local home: untouched
+    assert _storage_run(tmp_path, {home: "nfs"}, version="Docker version 27").stdout.strip() == "CONF="
+
+
+def test_podman_storage_skips_ram_and_foreign_folders(tmp_path):
+    home = str(tmp_path / "home")
+    (tmp_path / "local").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    os.symlink(tmp_path / "elsewhere", tmp_path / "local" / f"lumy-{os.getuid()}")   # planted by someone else
+    p = _storage_run(tmp_path, {home: "nfs", str(tmp_path / "ram"): "tmpfs"})
+    assert p.stdout.strip() == "CONF=" and not list((tmp_path / "elsewhere").iterdir())
+    assert engine.storage_prelude("host") == ""
+
+
+def test_progress_says_what_it_waits_for(capsys):
+    import time as _t
+    with cli._progress("Preparing the environment on box", every=0.05):
+        _t.sleep(0.18)
+    err = capsys.readouterr().err
+    assert err.startswith("lumy: Preparing the environment on box ...\n")
+    assert "lumy: still preparing the environment on box (0s)" in err
+    _t.sleep(0.1)
+    assert capsys.readouterr().err == ""                # stops with the step
+
+
+def test_home_folder_sync_never_copies_keys_or_caches(tmp_path, monkeypatch):
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / ".config" / "lumy" / "remotes.yaml"))
+    for f in ("notes.txt", "chem/run.py", ".cache/pip/big.whl", ".ssh/id_ed25519", ".config/lumy/keys/k",
+              ".config/other/settings", "data/.aws/credentials", "skip/x"):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("x")
+    os.symlink("/etc", tmp_path / "etc-link")
+    got = transport.walk_files(tmp_path, transport.DEFAULT_EXCLUDES, {"skip"})
+    assert got == [".config/other/settings", "chem/run.py", "etc-link", "notes.txt"]
+
+
+def test_tar_sync_streams_only_what_changed(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "sub").mkdir(parents=True)
+    (src / "a.txt").write_text("a")
+    (src / "sub" / "b.txt").write_text("b")
+    t = transport.SshTransport(remotes.Remote(name="box", host="u@box.example.org").validate())
+    monkeypatch.setattr(t, "ssh_argv", lambda script, **k: ["sh", "-c", script.replace('"$HOME"', str(dst))])
+    monkeypatch.setattr(t, "run", lambda script, **k: subprocess.run(
+        ["sh", "-c", script.replace('"$HOME"', str(dst))], capture_output=True, check=False))
+    t.at = "~/proj"
+    t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
+    assert (dst / "proj" / "sub" / "b.txt").read_text() == "b"
+    os.utime(src / "a.txt", (1_700_000_000, 1_700_000_000))
+    (dst / "proj" / "sub" / "b.txt").write_text("changed there")      # unchanged here: not re-sent
+    t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
+    assert (dst / "proj" / "sub" / "b.txt").read_text() == "changed there"
+    import shutil as _sh
+    _sh.rmtree(dst / "proj")                                           # remote wiped: full resend
+    t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
+    assert (dst / "proj" / "sub" / "b.txt").read_text() == "b"
+
+
+def test_copy_failure_names_the_space_fix(capsys):
+    t = transport.SshTransport(remotes.Remote(name="box", host="u@box.example.org").validate())
+    lines = [f"tar: f{i}: Cannot mkdir: Disk quota exceeded" for i in range(8)]
+    msg = t._copy_failed(2, lines)
+    assert "out of space" in msg and "lumy remote workdir box local" in msg
+    err = capsys.readouterr().err
+    assert err.count("Disk quota exceeded") == 5 and "and 3 more" in err
+    assert "out of space" not in t._copy_failed(1, ["rsync: connection unexpectedly closed"])
+
+
+def test_remote_path_local(tmp_path, monkeypatch):
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / "remotes.yaml"))
+    st = remotes.Store.load()
+    st.remotes["box"] = remotes.Remote(name="box", host="u@box.example.org").validate()
+    st.save()
+    monkeypatch.setattr(cli, "_probe", lambda t, fresh=False: {"uid": "1234"})
+    monkeypatch.setattr(cli, "_need_compute", lambda r: r)
+    (tmp_path / "p").mkdir()
+    a = cli.build_parser().parse_args(["run", "-r", "box", "--root", str(tmp_path / "p"), "--remote-path", "local",
+                                       "--", "true"])
+    proj, _, t = cli._open(a)
+    assert t.at == f"/var/tmp/lumy-1234/work/{proj.name}"

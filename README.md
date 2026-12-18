@@ -26,6 +26,62 @@ Nothing has to be installed on the remote except `sshd` and either docker or
 podman. Without a container runtime, uv, conda/micromamba and pip
 environments are created directly on the host instead.
 
+## Which command for what
+
+| Command | What it does | Typically |
+|---|---|---|
+| `lumy link` | Pairs *this device* with a machine, once: a key of its own there, the machine's host key pinned here, and what this device may do (compute, sharing). | first, once per device and machine |
+| `lumy remote` | The machines lumy knows, linked or not: list, set the default, check what they have. `remote add` stores one you reach with your own ssh setup instead (no per-device limits). | now and then |
+| `lumy up` | Your project there: sync, build or reuse its environment, then a shell inside it. | starting work |
+| `lumy run` | The same, for one command; `-d` leaves it running as a job. | training, tests |
+| `lumy code` | The same, with VS Code in the browser running inside the environment. | editing |
+| `lumy shell` | A shell in the environment as it already is: no sync, no build. | a quick look |
+| `lumy tunnel` | Only port forwards between this device and the machine, no project. | a notebook, a database, a web UI on it |
+| `lumy share` | The other way round: one port of this device, reachable on the machine. | let the machine call a local server |
+
+`up`, `run` and `code` all copy the project first; `shell` and `tunnel` never
+touch files. Everything except `link` and `remote` needs compute or sharing
+switched on for this device (`lumy link edit NAME`).
+
+```bash
+# once
+lumy link add me@gpu.example.org --name gpu
+lumy link add me@inner.example.org --via me@login.example.org   # only reachable through a login node
+lumy remote default gpu
+
+# a project, here or anywhere
+lumy up                                   # the project you're in
+lumy up ~/src/thesis                      # another one, without cd
+lumy code ~/src/thesis/paper              # VS Code opened at a subfolder
+lumy run -C ~/src/thesis -r inner -- pytest -x
+lumy shell                                # back into the running env
+
+# a folder that already lives on the remote (nothing synced)
+lumy up gpu:~/thesis                 # its env, a shell in that folder
+lumy code :~/thesis                       # the same on the default remote, in VS Code
+lumy run -C gpu:~/thesis --pull results.csv -- python eval.py   # results.csv lands here
+lumy up --remote-path ~/thesis            # or: sync this project into that folder there
+
+# only the network
+lumy tunnel open gpu -L 8888              # its localhost:8888 on yours
+lumy tunnel open gpu -L 15432:db:5432 --background
+lumy share 3000                           # your :3000 on gpu's localhost:3000
+```
+
+A PATH (`up`, `code`, `shell`) or `-C DIR` (any command, before or after its
+name) works as if you had `cd`ed there: lumy finds the project around it (git
+top level, else the nearest environment file) and starts the shell, command or
+VS Code in that folder.
+
+Written `REMOTE:PATH` (or `:PATH` for the default remote) it means a folder on
+the remote, scp-style: `~/x`, `x` (both under the remote home) or `/x`. lumy
+uses that folder as it is, syncs nothing, and builds the environment from the
+files it finds there (devcontainer, `pyproject.toml`, `environment.yml`,
+`requirements.txt`, `Dockerfile`, `.lumy/dev.yaml`). `--pull` then copies into
+the current folder here. To keep *syncing* a local project but choose where its
+copy lives, use `--remote-path ~/x` or `remote_path:` in `.lumy/dev.yaml`
+(`down --purge` never deletes such a folder).
+
 ## Linking a device
 
 `lumy link add USER@HOST` pairs *this* device with a machine:
@@ -86,12 +142,19 @@ the default.
 
 ### Pairing a device from another device
 
-A device with no login of its own gets in only when a device that is already
-linked approves it:
+Run `lumy link add USER@HOST` on the new device either way. If it can log in
+(a password or a key the machine accepts), it installs its own key and no other
+device is involved: approval would protect nothing, since whoever can log in can
+add keys anyway. If it can't (key-only machine, a login only your main device
+has, a phone you don't want to type the password on), `link add` prints a
+pairing code instead, and a device that is already linked lets it in.
+`lumy link request NAME` prints such a code straight away; `--no-pairing` makes
+`link add` just fail.
 
 ```bash
-new$      lumy link request gpu     # prints a code and this device's key fingerprint
+new$      lumy link add me@gpu.example.org   # can't log in: prints a code + key fingerprint
 linked$   lumy link approve         # paste the code; compare the fingerprint; tick permissions
+                                    # (it knows the machine from the code; -r NAME to choose another)
 new$      lumy link accept          # paste the reply
 ```
 
@@ -100,6 +163,42 @@ pinned, so the new device never trusts a host key on first sight. A reply only
 works for the request it answers (nonce), once, within 24 hours. Revoking a
 device refuses its new connections at once; a session it already has open
 stays up until it disconnects (sshd checks keys only at login).
+
+### Through jump hosts
+
+A machine you can only reach through another one (or several) is linked
+`--via` the hop in front of it, which is itself a remote here:
+
+```bash
+lumy link add me@bastion.example.org --name bastion
+lumy link add me@gpu.example.org --name gpu --via bastion   # 2 hops
+lumy link add me@inner.example.org --name inner --via gpu  # 3 hops; any depth
+```
+
+Every hop connects with its own device key, pinned host key and post-quantum
+key exchange (`ssh -W` through a ProxyCommand lumy builds from that remote).
+A linked hop only lets a device tunnel to its own loopback, so `--via` also
+adds `permitopen="gpu.example.org:22"` for exactly that target to this device's line
+on the hop; `lumy link rm gpu` takes it back. Hops can have compute off.
+Pairing works the same way, one hop at a time: pair `bastion`, then `gpu`
+(approving adds the permission for the new device on `bastion`).
+
+If you only want the inner machine, give `--via` the login node's address
+instead of a remote name. lumy links it as a pass-through only (no compute, no
+sharing, through to that one machine) and `lumy link rm` takes it away again:
+
+```sh
+lumy link add me@inner.example.org --via me@login.example.org   # one command, two logins
+```
+
+Machines that share one home directory (university pools, clusters) are fine:
+each link is its own key and line in that one `authorized_keys`, so linking
+the inner machine keeps the hop's line, and `lumy link rm` removes only its own.
+If your `~/.ssh/config` already sends the hop through another jump host, add
+`-o ProxyJump=none` to the hop's `link add`; a `--via` remote ignores config jumps.
+
+`--jump HOST` still passes `ssh -J` through for hops you reach with your own
+ssh setup; lumy's settings then apply to the last hop only.
 
 `lumy remote add` still exists for machines you'd rather reach with your own
 ssh setup; those have no per-device limits.
@@ -156,20 +255,20 @@ remote (`--gpus all`, or CDI on podman); force with `--gpus all|none`.
 | `lumy remote add NAME USER@HOST [--port --identity --jump --runtime --gpus --workdir -o K=V]` | store an unlinked remote in `~/.config/lumy/remotes.yaml` (mode 600) |
 | `lumy remote check [NAME]` | CPUs, RAM, disk, runtime, tools, GPUs |
 | `lumy remote ssh-config` | `Host lumy-NAME` blocks for `~/.ssh/config`, so VS Code Remote-SSH, JetBrains Gateway or plain `ssh` reach the same machines |
-| `lumy up [--no-shell]` | sync, ensure, shell (or just get ready) |
-| `lumy shell` | shell in the env, no sync |
+| `lumy up [PATH \| REMOTE:PATH] [--remote-path P] [--no-shell]` | sync, ensure, shell (or just get ready); REMOTE:PATH = a folder there, no sync |
+| `lumy shell [PATH]` | shell in the env, no sync |
 | `lumy run [-d] [--pull PATH] -- CMD` | sync, ensure, run; `-d` returns a job id |
 | `lumy jobs` / `lumy logs JOB [-f]` | detached runs; `logs -f` exits with the job's exit code |
 | `lumy pull PATH…` | copy results back from the remote workspace |
 | `lumy folders [--show\|--all\|--skip F\|--sync F]`, `up/run --pick` | which top-level folders sync (checkboxes, all on) |
-| `lumy code [--stop]`, `lumy up --code` | VS Code in the browser, in the env, over the link |
+| `lumy code [PATH] [--stop]`, `lumy up --code` | VS Code in the browser, in the env, over the link |
 | `lumy ports` | container port → remote loopback port |
 | `lumy status [--all]` / `lumy down [--rm\|--purge]` | containers; stop, remove (+ images), or also delete the remote copy |
 | `lumy tunnel open [REMOTE] -L 8888 -L 9000:8888 -L 15432:db:5432 -R 3000 -D 1080 [--project] [--background]` | standalone tunnels that reconnect with backoff; `--project` adds this project's container ports |
 | `lumy tunnel ls` / `lumy tunnel stop NAME\|--all` | background tunnels |
 | `eval "$(lumy activate)"` / `deactivate` | wrap `python python3 pip uv pytest ipython jupyter` (or `--commands`) plus `lx CMD…` to run remotely; prompt shows `(lumy:REMOTE)` |
 
-Flags shared by `up`, `shell` and `run`: `-r REMOTE`, `--root`, `--spec`,
+Flags shared by `up`, `shell` and `run`: `-r REMOTE`, `-C DIR|REMOTE:PATH`, `--remote-path`, `--root`, `--spec`,
 `--python`, `-p PORT`, `-e K=V` (or `-e K` to pass a local value), `--gpus`,
 `--cpus`, `--memory`, `--trust`, `--delete`.
 
@@ -191,6 +290,7 @@ memory: 32g
 apt: [git, build-essential]   # extra packages for generated images
 sync_exclude: [data/raw, "*.ckpt"]
 folder: api                   # where shells and commands start (devcontainer: workspaceFolder)
+remote_path: ~/thesis         # keep the remote copy there instead of lumy's work dir
 ```
 
 ## Launch folder
@@ -352,6 +452,11 @@ What isn't post-quantum yet, and why that's acceptable for now:
   tar is used, which never deletes). macOS and Linux; on Windows use WSL.
 - **Remote:** sshd; docker (with access for your user) or podman; for host
   mode, uv / micromamba / conda / python3 as the project needs.
+- Never synced, wherever they are in the project: `.ssh`, `.gnupg`, `.aws`,
+  `.azure`, `.kube`, `.docker`, `.netrc`, `.git-credentials`, `.pypirc`,
+  lumy's own config (device keys) and caches (`.cache`, `node_modules`, venvs).
+- Without rsync on this device (many notebook images) lumy streams a tar and
+  sends only files that changed since the last sync; it never deletes there.
 - Syncing in a git repo copies what git would see (tracked + untracked, minus
   ignored), not `.git` itself. `--delete` removes remote files that git no
   longer lists; outputs your code writes are otherwise left alone.
@@ -359,6 +464,19 @@ What isn't post-quantum yet, and why that's acceptable for now:
   environment change) stops them, and they are marked exit 137.
 - devcontainer `features` and compose-based devcontainers need the
   devcontainer CLI on the remote (`npm i -g @devcontainers/cli`).
+- **Network home directories** (university pools, clusters): rootless podman
+  keeps images in `~/.local/share/containers`, which there sits on NFS with a
+  small quota, so builds fail ("not enough free space"). lumy notices and
+  keeps its images on local disk instead, in `/var/tmp/lumy-<uid>` (only
+  yours, at least 2 GB free; never RAM-backed `/tmp`). Set `LUMY_STORAGE_BASES`
+  on the remote to offer other folders, e.g. a scratch disk. Your own podman
+  setup is not changed; a reboot that clears `/var/tmp` only means a rebuild.
+  The project copy itself lives in `~/.lumy/work` by default; on a small
+  quota put it on local disk too: `lumy link add … --workdir local`, later
+  `lumy remote workdir NAME local`, or per project `--remote-path local` /
+  `remote_path: local` (`/var/tmp/lumy-<uid>`, yours only; `lumy pull` what you
+  want to keep). It's a stored setting rather than a one-off flag so that
+  `jobs`, `logs` and `down` find the copy where `up` put it.
 
 ## Testing
 
