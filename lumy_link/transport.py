@@ -22,7 +22,10 @@ from pathlib import Path
 from .remotes import Remote
 
 DEFAULT_EXCLUDES = (".venv", "venv", "__pycache__", "*.pyc", ".mypy_cache", ".pytest_cache",
-                    ".ruff_cache", "node_modules", ".lumy", ".DS_Store")
+                    ".ruff_cache", "node_modules", ".lumy", ".DS_Store", ".cache",
+                    # credentials never leave this device, even when the project is a home folder
+                    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".git-credentials",
+                    ".pypirc")
 # Hybrid post-quantum key exchanges, strongest first (OpenSSH 9.9+ / 8.5+).
 _SNTRUP = "sntrup761x25519-sha512"
 PQ_KEX = ("mlkem768x25519-sha256", _SNTRUP, _SNTRUP + "@" + "openssh.com")   # (split: not an address)
@@ -333,8 +336,9 @@ class SshTransport(Transport):
         """skip_top: top-level folders not to copy (and never to delete there)."""
         self.run(f"mkdir -p {self._expr(dest_rel)}")
         files = _git_files(root)
+        own = lumy_config_rel(root)
         if files is not None:
-            files = [f for f in files if not _skipped(f, skip_top)]
+            files = [f for f in files if not _skipped(f, skip_top) and not (own and f.startswith(f"{own}/"))]
         excl = [*DEFAULT_EXCLUDES, *excludes]
         if shutil.which("rsync") and self._remote_has("rsync"):
             argv = ["rsync", "-az", "--human-readable", "-e", self._rsync_e()]
@@ -343,6 +347,7 @@ class SshTransport(Transport):
                 argv += ["--files-from=-", "--from0"]
             else:
                 argv += [f"--exclude=/{d}/" for d in sorted(skip_top)]   # anchored: top level only
+                argv += [f"--exclude=/{own}/"] if own else []
                 argv += [f"--exclude={e}" for e in excl]
                 if delete:
                     argv += ["--delete"]
@@ -370,20 +375,57 @@ class SshTransport(Transport):
         self.run(script, input=(keep + "\n").encode())
 
     def _tar_up(self, root, dest_rel, files, excl, skip_top=()):
-        import io
+        """Without rsync: stream a tar of what changed since the last sync here (never deletes)."""
+        import gzip
+        import json
+        import secrets
         import tarfile
+        import time
         if files is None:
-            files = [str(p.relative_to(root)) for p in root.rglob("*")
-                     if p.is_file() and not _excluded(str(p.relative_to(root)), excl)
-                     and not _skipped(str(p.relative_to(root)), skip_top)]
+            files = walk_files(root, excl, skip_top)
         else:
             files = [f for f in files if not _excluded(f, excl)]
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for f in files:
-                tar.add(root / f, arcname=f, recursive=False)
         dest = self._expr(dest_rel)
-        self.run(f"mkdir -p {dest} && tar xzf - -C {dest}", input=buf.getvalue())
+        state = cache_dir() / "sync" / f"{self.remote.name}-{_digest(f'{self.remote.host}:{dest}')}.json"
+        old = json.loads(state.read_text()) if state.is_file() else {}
+        have = self.run(f"cat {dest}/.lumy/sync-token 2>/dev/null || true", capture=True,
+                        check=False).stdout.decode(errors="replace").strip()
+        sent = old.get("files", {}) if old.get("token") and have == old["token"] else {}
+        stats = {}
+        for f in files:
+            try:
+                st = os.lstat(root / f)
+            except OSError:
+                continue
+            stats[f] = [st.st_size, st.st_mtime_ns]
+        todo = [f for f in stats if sent.get(f) != stats[f]]
+        if todo:
+            total = sum(stats[f][0] for f in todo)
+            print(f"lumy: sending {len(todo)} changed file(s), {_human(total)} (no rsync here: tar)",
+                  file=sys.stderr, flush=True)
+            proc = subprocess.Popen(self.ssh_argv(f"mkdir -p {dest} && tar xzf - -C {dest}"), stdin=subprocess.PIPE)
+            done, last = 0, time.monotonic()
+            try:
+                with gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=1) as gz, \
+                        tarfile.open(fileobj=gz, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+                    for f in todo:
+                        try:
+                            tar.add(root / f, arcname=f, recursive=False)
+                        except OSError as e:
+                            print(f"lumy: skipped {f}: {e.strerror}", file=sys.stderr)
+                        done += stats[f][0]
+                        if time.monotonic() - last > 5:
+                            print(f"lumy: sent {_human(done)} of {_human(total)}", file=sys.stderr, flush=True)
+                            last = time.monotonic()
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            if proc.wait() != 0:
+                raise TransportError(f"copying to {self.remote.name} failed (exit {proc.returncode})")
+        token = secrets.token_hex(8)
+        self.run(f"mkdir -p {dest}/.lumy && printf %s {token} > {dest}/.lumy/sync-token")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"token": token, "files": stats}))
 
     def sync_down(self, src_rel, local):
         local.parent.mkdir(parents=True, exist_ok=True)
@@ -411,6 +453,47 @@ def _capture(capture: bool, stdout_only: bool) -> dict:
     if stdout_only:
         return {"stdout": subprocess.PIPE}
     return {}
+
+
+def _digest(s: str) -> str:
+    import hashlib
+    return hashlib.sha256(s.encode()).hexdigest()[:12]
+
+
+def _human(n: float) -> str:
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n / 1024:.1f} GB" if n >= 1024 else f"{n:.1f} MB"
+
+
+def lumy_config_rel(root: Path) -> str | None:
+    """lumy's own config (device keys) relative to root, if the project contains it."""
+    from .remotes import store_path
+    try:
+        return store_path().parent.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def walk_files(root: Path, excl, skip_top=()) -> list[str]:
+    """Files under root, pruning excluded folders instead of walking into them."""
+    out, own = [], lumy_config_rel(root)
+    for d, dirs, names in os.walk(root):
+        rel = Path(d).relative_to(root)
+        keep = []
+        for n in dirs:
+            r = (rel / n).as_posix()
+            if _excluded(r, excl) or (rel == Path(".") and n in skip_top) or r == own:
+                continue
+            if os.path.islink(os.path.join(d, n)):
+                out.append(r)                      # the link itself, not what it points to
+            else:
+                keep.append(n)
+        dirs[:] = keep
+        out += [(rel / n).as_posix() for n in names if not _excluded((rel / n).as_posix(), excl)]
+    return sorted(out)
 
 
 def _skipped(rel: str, skip_top) -> bool:

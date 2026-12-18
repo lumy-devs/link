@@ -452,6 +452,11 @@ What isn't post-quantum yet, and why that's acceptable for now:
   tar is used, which never deletes). macOS and Linux; on Windows use WSL.
 - **Remote:** sshd; docker (with access for your user) or podman; for host
   mode, uv / micromamba / conda / python3 as the project needs.
+- Never synced, wherever they are in the project: `.ssh`, `.gnupg`, `.aws`,
+  `.azure`, `.kube`, `.docker`, `.netrc`, `.git-credentials`, `.pypirc`,
+  lumy's own config (device keys) and caches (`.cache`, `node_modules`, venvs).
+- Without rsync on this device (many notebook images) lumy streams a tar and
+  sends only files that changed since the last sync; it never deletes there.
 - Syncing in a git repo copies what git would see (tracked + untracked, minus
   ignored), not `.git` itself. `--delete` removes remote files that git no
   longer lists; outputs your code writes are otherwise left alone.

@@ -550,3 +550,28 @@ def test_folder_on_the_remote_and_remote_path(plain_box):
     (proj / ".lumy" / "dev.yaml").write_text(f"remote_path: {d}/placed2\n")
     assert lumy(proj, "run", "--", "cat", "f.txt").stdout == "placed\n" and (d / "placed2" / "f.txt").is_file()
     assert not (d / "w" / "work").exists()
+
+
+def test_sync_without_rsync_sends_changes_only_and_no_secrets(plain_box, tmp_path):
+    d, port = plain_box
+    norsync = tmp_path / "bin"
+    norsync.mkdir()
+    for b in Path("/usr/bin").iterdir():
+        if b.name != "rsync":
+            (norsync / b.name).symlink_to(b)
+    env = {"PATH": f"{Path(sys.executable).parent}:{norsync}"}
+    lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "box", "--port", str(port), "--yes",
+         "--identity", str(d / "clientkey"), "-o", f"UserKnownHostsFile={d}/known_hosts",
+         "--authorized-keys", str(d / "authorized_keys"), "--runtime", "host", "--workdir", str(d / "w"))
+    home = d / "home"
+    for f in ("notes.txt", "chem/run.py", ".cache/huge.bin", ".ssh/id_ed25519"):
+        (home / f).parent.mkdir(parents=True, exist_ok=True)
+        (home / f).write_text(f)
+    out = lumy(home, "run", "--remote-path", str(d / "copy"), "--", "ls", "-A", env=env)
+    assert "no rsync here: tar" in out.stderr and "sending 2 changed file(s)" in out.stderr
+    assert sorted(out.stdout.split()) == [".lumy", "chem", "notes.txt"]
+    again = lumy(home, "run", "--remote-path", str(d / "copy"), "--", "true", env=env)
+    assert "sending" not in again.stderr
+    (home / "notes.txt").write_text("edited")
+    third = lumy(home, "run", "--remote-path", str(d / "copy"), "--", "cat", "notes.txt", env=env)
+    assert "sending 1 changed file(s)" in third.stderr and third.stdout == "edited"

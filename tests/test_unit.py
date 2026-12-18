@@ -1041,3 +1041,37 @@ def test_progress_says_what_it_waits_for(capsys):
     assert "lumy: still preparing the environment on box (0s)" in err
     _t.sleep(0.1)
     assert capsys.readouterr().err == ""                # stops with the step
+
+
+def test_home_folder_sync_never_copies_keys_or_caches(tmp_path, monkeypatch):
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / ".config" / "lumy" / "remotes.yaml"))
+    for f in ("notes.txt", "chem/run.py", ".cache/pip/big.whl", ".ssh/id_ed25519", ".config/lumy/keys/k",
+              ".config/other/settings", "data/.aws/credentials", "skip/x"):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("x")
+    os.symlink("/etc", tmp_path / "etc-link")
+    got = transport.walk_files(tmp_path, transport.DEFAULT_EXCLUDES, {"skip"})
+    assert got == [".config/other/settings", "chem/run.py", "etc-link", "notes.txt"]
+
+
+def test_tar_sync_streams_only_what_changed(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "sub").mkdir(parents=True)
+    (src / "a.txt").write_text("a")
+    (src / "sub" / "b.txt").write_text("b")
+    t = transport.SshTransport(remotes.Remote(name="box", host="u@box.example.org").validate())
+    monkeypatch.setattr(t, "ssh_argv", lambda script, **k: ["sh", "-c", script.replace('"$HOME"', str(dst))])
+    monkeypatch.setattr(t, "run", lambda script, **k: subprocess.run(
+        ["sh", "-c", script.replace('"$HOME"', str(dst))], capture_output=True, check=False))
+    t.at = "~/proj"
+    t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
+    assert (dst / "proj" / "sub" / "b.txt").read_text() == "b"
+    os.utime(src / "a.txt", (1_700_000_000, 1_700_000_000))
+    (dst / "proj" / "sub" / "b.txt").write_text("changed there")      # unchanged here: not re-sent
+    t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
+    assert (dst / "proj" / "sub" / "b.txt").read_text() == "changed there"
+    import shutil as _sh
+    _sh.rmtree(dst / "proj")                                           # remote wiped: full resend
+    t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
+    assert (dst / "proj" / "sub" / "b.txt").read_text() == "b"
