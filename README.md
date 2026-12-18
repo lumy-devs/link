@@ -459,6 +459,13 @@ What isn't post-quantum yet, and why that's acceptable for now:
   environment change) stops them, and they are marked exit 137.
 - devcontainer `features` and compose-based devcontainers need the
   devcontainer CLI on the remote (`npm i -g @devcontainers/cli`).
+- **Network home directories** (university pools, clusters): rootless podman
+  keeps images in `~/.local/share/containers`, which there sits on NFS with a
+  small quota, so builds fail ("not enough free space"). lumy notices and
+  keeps its images on local disk instead, in `/var/tmp/lumy-<uid>` (only
+  yours, at least 2 GB free; never RAM-backed `/tmp`). Set `LUMY_STORAGE_BASES`
+  on the remote to offer other folders, e.g. a scratch disk. Your own podman
+  setup is not changed; a reboot that clears `/var/tmp` only means a rebuild.
 
 ## Testing
 

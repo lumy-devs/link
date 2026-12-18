@@ -989,3 +989,44 @@ def test_fetch_spec_copies_only_environment_files(tmp_path, monkeypatch):
     assert envspec.detect(root).kind == "devcontainer"
     with pytest.raises(project.ProjectError, match="not a folder"):
         cli._fetch_spec(T(), "~/nope")
+
+
+def _storage_run(tmp_path, fs_types: dict, version="podman version 4.9.3"):
+    """Run the storage prelude with a fake podman and a stat that reports fs_types per path."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    graph = tmp_path / "home" / ".local" / "share" / "containers" / "storage"
+    (bin_ / "podman").write_text(f'#!/bin/sh\ncase "$1" in --version) echo "{version}";; info) echo "{graph}";; esac\n')
+    cases = "".join(f'  "{k}") echo {v};;\n' for k, v in fs_types.items())
+    (bin_ / "stat").write_text(f'#!/bin/sh\neval last=\\${{$#}}\ncase "$last" in\n{cases}  *) echo ext2/ext3;; esac\n')
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    script = engine.storage_prelude("podman") + 'echo "CONF=${CONTAINERS_STORAGE_CONF:-}"\n'
+    env = {"PATH": f"{bin_}:/usr/bin:/bin", "LUMY_STORAGE_BASES": f"{tmp_path / 'local'} {tmp_path / 'ram'}"}
+    (tmp_path / "local").mkdir(exist_ok=True)
+    (tmp_path / "ram").mkdir(exist_ok=True)
+    return subprocess.run(["sh", "-ec", script], capture_output=True, text=True, env=env, check=True)
+
+
+def test_podman_on_a_network_home_builds_on_local_disk(tmp_path):
+    home = str(tmp_path / "home")
+    p = _storage_run(tmp_path, {home: "nfs", str(tmp_path / "ram"): "tmpfs"})
+    local = tmp_path / "local" / f"lumy-{os.getuid()}"
+    assert p.stdout.strip() == f"CONF={local}/storage.conf" and "network drive" in p.stderr
+    assert f'graphroot = "{local}/storage"' in (local / "storage.conf").read_text()
+    assert local.stat().st_mode & 0o077 == 0
+    assert "network drive" not in _storage_run(tmp_path, {home: "nfs"}).stderr      # said once
+
+    assert _storage_run(tmp_path, {home: "ext2/ext3"}).stdout.strip() == "CONF="      # local home: untouched
+    assert _storage_run(tmp_path, {home: "nfs"}, version="Docker version 27").stdout.strip() == "CONF="
+
+
+def test_podman_storage_skips_ram_and_foreign_folders(tmp_path):
+    home = str(tmp_path / "home")
+    (tmp_path / "local").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    os.symlink(tmp_path / "elsewhere", tmp_path / "local" / f"lumy-{os.getuid()}")   # planted by someone else
+    p = _storage_run(tmp_path, {home: "nfs", str(tmp_path / "ram"): "tmpfs"})
+    assert p.stdout.strip() == "CONF=" and not list((tmp_path / "elsewhere").iterdir())
+    assert engine.storage_prelude("host") == ""
