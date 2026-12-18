@@ -1030,3 +1030,14 @@ def test_podman_storage_skips_ram_and_foreign_folders(tmp_path):
     p = _storage_run(tmp_path, {home: "nfs", str(tmp_path / "ram"): "tmpfs"})
     assert p.stdout.strip() == "CONF=" and not list((tmp_path / "elsewhere").iterdir())
     assert engine.storage_prelude("host") == ""
+
+
+def test_progress_says_what_it_waits_for(capsys):
+    import time as _t
+    with cli._progress("Preparing the environment on box", every=0.05):
+        _t.sleep(0.18)
+    err = capsys.readouterr().err
+    assert err.startswith("lumy: Preparing the environment on box ...\n")
+    assert "lumy: still preparing the environment on box (0s)" in err
+    _t.sleep(0.1)
+    assert capsys.readouterr().err == ""                # stops with the step

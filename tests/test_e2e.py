@@ -515,7 +515,8 @@ def test_project_by_path_instead_of_cd(plain_box):
     (proj / "sub" / "f.txt").write_text("from sub\n")
     assert lumy(d, "run", "-C", str(proj / "sub"), "--", "cat", "f.txt").stdout == "from sub\n"
     assert lumy(d, "-C", str(proj), "run", "--", "cat", "sub/f.txt").stdout == "from sub\n"
-    lumy(d, "up", str(proj / "sub"), "--no-shell")
+    err = lumy(d, "up", str(proj / "sub"), "--no-shell").stderr
+    assert "syncing proj to box ..." in err and "preparing the environment on box ..." in err
     assert [p.parent.name for p in (d / "w" / "work").glob("*/sub/f.txt")] == ["sub"]
     assert "not a folder" in lumy(d, "up", str(proj / "nope"), check=False).stderr
 

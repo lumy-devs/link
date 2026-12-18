@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import os
@@ -32,6 +33,7 @@ import shlex
 import shutil
 import sys
 import tarfile
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -66,6 +68,22 @@ examples:
   lumy up --remote-path ~/thesis      sync this project into that folder there
   lumy tunnel open gpu -L 15432:db:5432 --background
 """
+
+
+@contextlib.contextmanager
+def _progress(msg: str, every: float = 30.0):
+    """Say what's happening, and keep saying so while it takes long."""
+    _say(msg + " ...")
+    t0, done = time.monotonic(), threading.Event()
+
+    def beat():
+        while not done.wait(every):
+            _say(f"still {msg[:1].lower() + msg[1:]} ({int(time.monotonic() - t0)}s)")
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        yield
+    finally:
+        done.set()
 
 
 def _say(msg: str) -> None:
@@ -130,7 +148,9 @@ def _probe(t: transport.Transport, fresh: bool = False) -> dict[str, str]:
     f = transport.cache_dir() / f"probe-{t.remote.name}.json"
     if not fresh and f.is_file() and time.time() - f.stat().st_mtime < 600:
         return json.loads(f.read_text())
-    p = t.run(engine.PROBE, capture=True)
+    hop = f" through {t.remote.via}" if t.remote.via else (f" through {t.remote.jump}" if t.remote.jump else "")
+    with _progress(f"connecting to {t.remote.name}{hop}"):
+        p = t.run(engine.PROBE, capture=True)
     data = engine.parse_probe(p.stdout.decode(errors="replace"))
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(data))
@@ -249,7 +269,9 @@ def _open(a, need_compute: bool = True):
         remote = _need_compute(remote) if need_compute else remote
         t = transport.connect(remote)
         t.at = target
-        proj = replace(project.load(_fetch_spec(t, target)), identity=f"{remote.host}:{target}",
+        with _progress(f"reading {remote.name}:{target}"):
+            root = _fetch_spec(t, target)
+        proj = replace(project.load(root), identity=f"{remote.host}:{target}",
                        remote_only=True)
         return proj, remote, t
     proj = project.load(Path(a.root) if a.root else None)
@@ -322,8 +344,9 @@ def _sync(proj, t, a, spec) -> None:
     excl = list(proj.config.get("sync_exclude") or [])
     skip = folders.effective_skip(proj.name, spec, _launch(proj, spec))
     started = time.monotonic()
-    t.sync_up(proj.root, t.dest(proj.name), excludes=excl, delete=getattr(a, "delete", False),
-              skip_top=skip)
+    with _progress(f"syncing {proj.root.name} to {t.remote.name}"):
+        t.sync_up(proj.root, t.dest(proj.name), excludes=excl, delete=getattr(a, "delete", False),
+                  skip_top=skip)
     _say(f"synced {proj.root.name} -> {t.remote.name}{':' + t.at if t.at else ''} "
          f"({time.monotonic() - started:.1f}s)"
          + (f", not syncing {', '.join(sorted(skip))} (lumy folders)" if skip else ""))
@@ -373,9 +396,11 @@ def _execute(t, req, *, forward: bool = True) -> int:
         fw = _forwards(t, ports) if forward else ()
         if fw:
             _say("forwarding " + ", ".join("localhost:" + f.split(":")[1] for f in fw))
+        _say(f"preparing the environment on {t.remote.name} ...")
         return t.run(engine.ensure_and_exec(req), tty=req.tty, check=False, forwards=fw,
                      stdin=not req.detach_id).returncode
-    p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
+    with _progress(f"preparing the environment on {t.remote.name}"):
+        p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
     if p.returncode != 0:
         return p.returncode
     ports = engine.parse_ports(p.stdout.decode(errors="replace"))
@@ -451,7 +476,8 @@ def start_code(a, proj, t, spec, opts, rt, probe) -> int:
         raise vscode.VscodeError("this remote hands devcontainers to the devcontainer CLI, "
                                  "which lumy code can't publish a port through yet")
     vscode.ensure_license(getattr(a, "accept_license", False))
-    t.run(vscode.install_script(t.workspace(proj.name, proj.root)))
+    with _progress(f"checking VS Code on {t.remote.name}"):
+        t.run(vscode.install_script(t.workspace(proj.name, proj.root)))
     token = vscode.token_for(proj.name)
     launch = _launch(proj, spec)
     if getattr(a, "explicit_dir", False):
@@ -463,15 +489,18 @@ def start_code(a, proj, t, spec, opts, rt, probe) -> int:
         _code_port(opts, rt)
     req = _request(proj, t, spec, opts, rt, probe, command=["sh", "-c", vscode.serve_script(bind, port, launch)])
     if engine.two_phase(req):
-        p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
+        with _progress(f"preparing the environment on {t.remote.name}"):
+            p = t.run(engine.ensure_script(req), check=False, stdout_only=True)
         if p.returncode != 0:
             return p.returncode
         published = engine.parse_ports(p.stdout.decode(errors="replace")).get(port)
         if not published:
             raise vscode.VscodeError(f"the container does not publish port {port}")
-        p = t.run(engine.exec_script(req), check=False, stdout_only=True, input=token.encode())
+        with _progress("starting VS Code"):
+            p = t.run(engine.exec_script(req), check=False, stdout_only=True, input=token.encode())
     else:
-        p = t.run(engine.ensure_and_exec(req), check=False, stdout_only=True, input=token.encode())
+        with _progress("starting VS Code"):
+            p = t.run(engine.ensure_and_exec(req), check=False, stdout_only=True, input=token.encode())
     if p.returncode != 0:
         return p.returncode
     listening = vscode.parse_port(p.stdout.decode(errors="replace"))
@@ -495,7 +524,9 @@ def start_code(a, proj, t, spec, opts, rt, probe) -> int:
             tunnel.start_background(name, t.remote, [tunnel.parse_forward(spec_s)], [spec_s])
             st["local_port"] = local
             vscode.save_state(proj.name, st)
-        if not _wait_http(local):
+        with _progress("waiting for VS Code to answer"):
+            answered = _wait_http(local)
+        if not answered:
             raise vscode.VscodeError(f"VS Code is running on {t.remote.name}, but the tunnel to it isn't "
                                      f"answering; see lumy tunnel ls")
     link = vscode.url(local, token)
