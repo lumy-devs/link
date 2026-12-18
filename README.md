@@ -471,6 +471,9 @@ What isn't post-quantum yet, and why that's acceptable for now:
   yours, at least 2 GB free; never RAM-backed `/tmp`). Set `LUMY_STORAGE_BASES`
   on the remote to offer other folders, e.g. a scratch disk. Your own podman
   setup is not changed; a reboot that clears `/var/tmp` only means a rebuild.
+  The project copy itself lives in `~/.lumy/work` by default; on a small
+  quota move it to local disk too: `lumy remote workdir NAME local`
+  (`/var/tmp/lumy-<uid>`, yours only; `lumy pull` what you want to keep).
 
 ## Testing
 

@@ -1075,3 +1075,13 @@ def test_tar_sync_streams_only_what_changed(tmp_path, monkeypatch):
     _sh.rmtree(dst / "proj")                                           # remote wiped: full resend
     t._tar_up(src, "~/proj", None, transport.DEFAULT_EXCLUDES)
     assert (dst / "proj" / "sub" / "b.txt").read_text() == "b"
+
+
+def test_copy_failure_names_the_space_fix(capsys):
+    t = transport.SshTransport(remotes.Remote(name="box", host="u@box.example.org").validate())
+    lines = [f"tar: f{i}: Cannot mkdir: Disk quota exceeded" for i in range(8)]
+    msg = t._copy_failed(2, lines)
+    assert "out of space" in msg and "lumy remote workdir box local" in msg
+    err = capsys.readouterr().err
+    assert err.count("Disk quota exceeded") == 5 and "and 3 more" in err
+    assert "out of space" not in t._copy_failed(1, ["rsync: connection unexpectedly closed"])

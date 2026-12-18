@@ -205,6 +205,30 @@ def cmd_remote_kex(a) -> int:
     return 0
 
 
+def cmd_remote_workdir(a) -> int:
+    st = remotes.Store.load()
+    r = st.get(a.name)
+    if r.is_local:
+        raise remotes.RemoteError("'local' runs projects in place")
+    if a.path is None:
+        print(f"{r.name}: workdir={r.workdir}")
+        return 0
+    path = a.path.removeprefix("~/")
+    if path == "local":
+        uid = _probe(transport.connect(r), fresh=True).get("uid", "")
+        if not uid.isdigit():
+            raise remotes.RemoteError(f"could not read your user id on {r.name}")
+        path = f"/var/tmp/lumy-{uid}"
+    r.workdir = path
+    st.remotes[r.name] = r.validate()
+    st.save()
+    print(f"{r.name}: lumy's copies now go to {path}/work on {r.name}")
+    if path.startswith(("/tmp/", "/var/tmp/")):
+        _say("that's local to that one machine, and may be cleared (e.g. on reboot): lumy syncs again, "
+             "but `lumy pull` results you want to keep")
+    return 0
+
+
 def cmd_remote_ssh_config(a) -> int:
     """Host blocks for ~/.ssh/config, so VS Code / JetBrains / plain ssh reach the same remotes."""
     st = remotes.Store.load()
@@ -846,6 +870,10 @@ def register(sub) -> None:
     ra.add_argument("--kex", default="pq", choices=remotes.KEX_MODES,
                     help="pq (default): post-quantum hybrid key exchange only; prefer; classic")
     ra.set_defaults(fn=cmd_remote_add)
+    rw = r.add_parser("workdir", help="where lumy keeps its copies on that machine")
+    rw.add_argument("name")
+    rw.add_argument("path", nargs="?", help="~-relative or absolute; `local`: /var/tmp/lumy-<uid> (local disk)")
+    rw.set_defaults(fn=cmd_remote_workdir)
     rk = r.add_parser("kex", help="key exchange: pq (post-quantum only), prefer, classic")
     rk.add_argument("name")
     rk.add_argument("mode", nargs="?", choices=remotes.KEX_MODES)

@@ -575,3 +575,17 @@ def test_sync_without_rsync_sends_changes_only_and_no_secrets(plain_box, tmp_pat
     (home / "notes.txt").write_text("edited")
     third = lumy(home, "run", "--remote-path", str(d / "copy"), "--", "cat", "notes.txt", env=env)
     assert "sending 1 changed file(s)" in third.stderr and third.stdout == "edited"
+
+
+def test_remote_workdir_moves_lumys_copies(plain_box):
+    d, port = plain_box
+    lumy(d, "link", "add", f"{_user()}@127.0.0.1", "--name", "box", "--port", str(port), "--yes",
+         "--identity", str(d / "clientkey"), "-o", f"UserKnownHostsFile={d}/known_hosts",
+         "--authorized-keys", str(d / "authorized_keys"), "--runtime", "host", "--workdir", str(d / "w"))
+    assert lumy(d, "remote", "workdir", "box").stdout.strip() == f"box: workdir={d}/w"
+    lumy(d, "remote", "workdir", "box", str(d / "local-disk"))
+    proj = d / "proj"
+    proj.mkdir()
+    (proj / "f.txt").write_text("moved\n")
+    assert lumy(proj, "run", "--", "cat", "f.txt").stdout == "moved\n"
+    assert list((d / "local-disk" / "work").glob("*/f.txt")) and not (d / "w" / "work").exists()

@@ -334,6 +334,7 @@ class SshTransport(Transport):
 
     def sync_up(self, root, dest_rel, *, excludes=(), delete=False, skip_top=()):
         """skip_top: top-level folders not to copy (and never to delete there)."""
+        self._guard_workdir()
         self.run(f"mkdir -p {self._expr(dest_rel)}")
         files = _git_files(root)
         own = lumy_config_rel(root)
@@ -353,14 +354,39 @@ class SshTransport(Transport):
                     argv += ["--delete"]
             argv += ["--", f"{root}/", self._remote_path(dest_rel) + "/"]
             stdin = b"\0".join(f.encode() for f in files) if files is not None else None
-            p = subprocess.run(argv, check=False,
+            p = subprocess.run(argv, check=False, stderr=subprocess.PIPE,
                                **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
             if p.returncode != 0:
-                raise TransportError(f"rsync to {self.remote.name} failed (exit {p.returncode})")
+                raise TransportError(self._copy_failed(p.returncode, p.stderr.decode(errors="replace").splitlines()))
             if delete and files is not None:
                 self._delete_missing(root, dest_rel, files, skip_top)
             return
         self._tar_up(root, dest_rel, files, excl, skip_top)
+
+    def _copy_failed(self, rc: int, lines: list[str]) -> str:
+        for line in lines[:5]:
+            print(line, file=sys.stderr)
+        if len(lines) > 5:
+            print(f"... and {len(lines) - 5} more", file=sys.stderr)
+        msg = f"copying to {self.remote.name} failed (exit {rc})"
+        if any("quota exceeded" in x.lower() or "no space left" in x.lower() for x in lines):
+            msg += (f": {self.remote.name} is out of space where lumy keeps its copy ({self.remote.workdir}). "
+                    "Free some there, or keep lumy's copies on that machine's local disk: "
+                    f"lumy remote workdir {self.remote.name} local")
+        return msg
+
+    def _guard_workdir(self) -> None:
+        """A work dir in a shared temp folder must be ours: nobody else may plant it first."""
+        w = self.remote.workdir
+        if not w.startswith(("/tmp/", "/var/tmp/")):
+            return
+        top = "/".join(w.split("/")[:3])
+        q = shlex.quote(top)
+        p = self.run(f'mkdir -m 700 {q} 2>/dev/null || true; [ -d {q} ] && [ ! -L {q} ] && [ -O {q} ]',
+                     check=False)
+        if p.returncode != 0:
+            raise TransportError(f"{top} on {self.remote.name} exists but isn't yours; pick another "
+                                 f"work dir (lumy remote workdir {self.remote.name} PATH)")
 
     def _delete_missing(self, root, dest_rel, files, skip_top=()):
         """With --files-from rsync can't delete; remove remote files git no longer lists.
@@ -403,7 +429,9 @@ class SshTransport(Transport):
             total = sum(stats[f][0] for f in todo)
             print(f"lumy: sending {len(todo)} changed file(s), {_human(total)} (no rsync here: tar)",
                   file=sys.stderr, flush=True)
-            proc = subprocess.Popen(self.ssh_argv(f"mkdir -p {dest} && tar xzf - -C {dest}"), stdin=subprocess.PIPE)
+            proc = subprocess.Popen(self.ssh_argv(f"mkdir -p {dest} && tar xzf - -C {dest}"), stdin=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+            errs = _drain(proc.stderr)
             done, last = 0, time.monotonic()
             try:
                 with gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=1) as gz, \
@@ -421,7 +449,8 @@ class SshTransport(Transport):
             except BrokenPipeError:
                 pass
             if proc.wait() != 0:
-                raise TransportError(f"copying to {self.remote.name} failed (exit {proc.returncode})")
+                errs.join(5)
+                raise TransportError(self._copy_failed(proc.returncode, errs.lines))
         token = secrets.token_hex(8)
         self.run(f"mkdir -p {dest}/.lumy && printf %s {token} > {dest}/.lumy/sync-token")
         state.parent.mkdir(parents=True, exist_ok=True)
@@ -453,6 +482,23 @@ def _capture(capture: bool, stdout_only: bool) -> dict:
     if stdout_only:
         return {"stdout": subprocess.PIPE}
     return {}
+
+
+class _drain:
+    """Read a pipe in the background (so the other side never blocks on it); keep its lines."""
+
+    def __init__(self, pipe):
+        import threading
+        self.lines: list[str] = []
+        self._t = threading.Thread(target=self._read, args=(pipe,), daemon=True)
+        self._t.start()
+
+    def _read(self, pipe):
+        for raw in pipe:
+            self.lines.append(raw.decode(errors="replace").rstrip())
+
+    def join(self, timeout: float) -> None:
+        self._t.join(timeout)
 
 
 def _digest(s: str) -> str:
