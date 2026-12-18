@@ -472,8 +472,11 @@ What isn't post-quantum yet, and why that's acceptable for now:
   on the remote to offer other folders, e.g. a scratch disk. Your own podman
   setup is not changed; a reboot that clears `/var/tmp` only means a rebuild.
   The project copy itself lives in `~/.lumy/work` by default; on a small
-  quota move it to local disk too: `lumy remote workdir NAME local`
-  (`/var/tmp/lumy-<uid>`, yours only; `lumy pull` what you want to keep).
+  quota put it on local disk too: `lumy link add … --workdir local`, later
+  `lumy remote workdir NAME local`, or per project `--remote-path local` /
+  `remote_path: local` (`/var/tmp/lumy-<uid>`, yours only; `lumy pull` what you
+  want to keep). It's a stored setting rather than a one-off flag so that
+  `jobs`, `logs` and `down` find the copy where `up` put it.
 
 ## Testing
 

@@ -1085,3 +1085,17 @@ def test_copy_failure_names_the_space_fix(capsys):
     err = capsys.readouterr().err
     assert err.count("Disk quota exceeded") == 5 and "and 3 more" in err
     assert "out of space" not in t._copy_failed(1, ["rsync: connection unexpectedly closed"])
+
+
+def test_remote_path_local(tmp_path, monkeypatch):
+    monkeypatch.setenv("LUMY_REMOTES", str(tmp_path / "remotes.yaml"))
+    st = remotes.Store.load()
+    st.remotes["box"] = remotes.Remote(name="box", host="u@box.example.org").validate()
+    st.save()
+    monkeypatch.setattr(cli, "_probe", lambda t, fresh=False: {"uid": "1234"})
+    monkeypatch.setattr(cli, "_need_compute", lambda r: r)
+    (tmp_path / "p").mkdir()
+    a = cli.build_parser().parse_args(["run", "-r", "box", "--root", str(tmp_path / "p"), "--remote-path", "local",
+                                       "--", "true"])
+    proj, _, t = cli._open(a)
+    assert t.at == f"/var/tmp/lumy-1234/work/{proj.name}"

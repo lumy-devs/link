@@ -377,7 +377,7 @@ class SshTransport(Transport):
 
     def _guard_workdir(self) -> None:
         """A work dir in a shared temp folder must be ours: nobody else may plant it first."""
-        w = self.remote.workdir
+        w = self.at if self.at and self.at.startswith("/") else self.remote.workdir
         if not w.startswith(("/tmp/", "/var/tmp/")):
             return
         top = "/".join(w.split("/")[:3])

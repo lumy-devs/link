@@ -99,6 +99,8 @@ def cmd_remote_add(a) -> int:
     r = remotes.Remote(name=a.name, host=a.host, port=a.port, identity=a.identity, jump=a.jump, via=a.via,
                        runtime=a.runtime, gpus=a.gpus, workdir=a.workdir, ssh_options=a.ssh_option or [],
                        kex=a.kex)
+    if a.workdir == "local":
+        r.workdir = local_disk(transport.connect(r.validate()))
     st.remotes[a.name] = r.validate()
     if a.default or not st.default:
         st.default = a.name
@@ -205,6 +207,14 @@ def cmd_remote_kex(a) -> int:
     return 0
 
 
+def local_disk(t) -> str:
+    """This user's private folder on the remote's local disk (same as for podman images)."""
+    uid = _probe(t).get("uid", "")
+    if not uid.isdigit():
+        raise remotes.RemoteError(f"could not read your user id on {t.remote.name}")
+    return f"/var/tmp/lumy-{uid}"
+
+
 def cmd_remote_workdir(a) -> int:
     st = remotes.Store.load()
     r = st.get(a.name)
@@ -215,10 +225,7 @@ def cmd_remote_workdir(a) -> int:
         return 0
     path = a.path.removeprefix("~/")
     if path == "local":
-        uid = _probe(transport.connect(r), fresh=True).get("uid", "")
-        if not uid.isdigit():
-            raise remotes.RemoteError(f"could not read your user id on {r.name}")
-        path = f"/var/tmp/lumy-{uid}"
+        path = local_disk(transport.connect(r))
     r.workdir = path
     st.remotes[r.name] = r.validate()
     st.save()
@@ -304,7 +311,8 @@ def _open(a, need_compute: bool = True):
     t = transport.connect(remote)
     at = getattr(a, "remote_path", None) or proj.config.get("remote_path")
     if at and not remote.is_local:
-        t.at = transport.remote_folder(str(at))
+        at = f"{local_disk(t)}/work/{proj.name}" if str(at) == "local" else str(at)
+        t.at = transport.remote_folder(at)
     return proj, remote, t
 
 
@@ -823,7 +831,8 @@ def _dir_flag(p: argparse.ArgumentParser) -> None:
 
 def _remote_path_flag(p: argparse.ArgumentParser) -> None:
     p.add_argument("--remote-path", metavar="PATH",
-                   help="keep the remote copy in this folder there (~/x or /x) instead of lumy's work dir")
+                   help="keep the remote copy in this folder there (~/x or /x) instead of lumy's work dir; "
+                        "`local`: that machine's local disk")
 
 
 def _env_flags(p: argparse.ArgumentParser) -> None:
@@ -864,7 +873,7 @@ def register(sub) -> None:
     ra.add_argument("--jump", help="ssh -J bastion (your own ssh setup for that hop)")
     ra.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
     ra.add_argument("--gpus", default="auto", choices=remotes.GPUS)
-    ra.add_argument("--workdir", default=".lumy")
+    ra.add_argument("--workdir", default=".lumy", help="~-relative or absolute; `local`: its local disk")
     ra.add_argument("-o", "--ssh-option", action="append", help="Key=value (repeatable)")
     ra.add_argument("--default", action="store_true")
     ra.add_argument("--kex", default="pq", choices=remotes.KEX_MODES,

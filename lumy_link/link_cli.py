@@ -125,6 +125,9 @@ def cmd_link_add(a) -> int:
                 ssh_options=link.pinned_options(name, base.ssh_options, "yes"), link=rec).validate()
     link.close_master(r)
     mode = link.verify(r)
+    if a.workdir == "local":
+        from .cli import local_disk
+        r = replace(r, workdir=local_disk(link.SshTransport(r))).validate()
     st.remotes[name] = r
     if not hop_for and (a.default or not st.default):
         st.default = name
@@ -426,7 +429,9 @@ def register(sub) -> None:
     la.add_argument("-o", "--ssh-option", action="append")
     la.add_argument("--runtime", default="auto", choices=remotes.RUNTIMES)
     la.add_argument("--gpus", default="auto", choices=remotes.GPUS)
-    la.add_argument("--workdir", default=".lumy")
+    la.add_argument("--workdir", default=".lumy",
+                    help="where lumy keeps its copies there (~-relative or absolute); `local`: its local disk "
+                         "(/var/tmp/lumy-<uid>, for small or network homes)")
     la.add_argument("--kex", default="pq", choices=remotes.KEX_MODES,
                     help="pq (default): post-quantum hybrid key exchange only; prefer; classic")
     la.add_argument("--key-type", default="ed25519", choices=("ed25519", "ed25519-sk"),
